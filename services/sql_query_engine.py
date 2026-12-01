@@ -9,6 +9,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from database.db import get_active_db_engine, get_connection
+
 logger = logging.getLogger("sql_query_engine")
 
 DANGEROUS_SQL_PATTERNS = [
@@ -40,31 +42,37 @@ class SQLQueryEngine:
 
     def discover_schema(self) -> Dict[str, Any]:
         """
-        Inspect SQLite database metadata and build a structured schema catalog.
+        Inspect active PostgreSQL or SQLite database metadata and build a structured schema catalog.
         """
-        if not os.path.exists(self.db_path):
+        active_engine = get_active_db_engine()
+        if active_engine != "postgresql" and not os.path.exists(self.db_path):
             return {"tables": {}, "views": {}}
 
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
+        conn = get_connection() if active_engine == "postgresql" else sqlite3.connect(self.db_path)
+        if active_engine != "postgresql":
+            conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 
-        # Get all tables
-        cur.execute("""
-            SELECT name, type, sql FROM sqlite_master 
-            WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
-            ORDER BY name;
-        """)
-        entities = cur.fetchall()
+        if active_engine == "postgresql":
+            cur.execute("""
+                SELECT table_name AS name, table_type AS type
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+                ORDER BY table_name;
+            """)
+            entities = cur.fetchall()
+        else:
+            cur.execute("""
+                SELECT name, type, sql FROM sqlite_master 
+                WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+                ORDER BY name;
+            """)
+            entities = cur.fetchall()
 
         tables_meta = {}
         for ent in entities:
-            tname = ent["name"]
-            ttype = ent["type"]
-
-            # Columns info
-            cur.execute(f'PRAGMA table_info("{tname}");')
-            cols_info = cur.fetchall()
+            tname = ent["name"] if isinstance(ent, dict) or hasattr(ent, "keys") else ent[0]
+            ttype = ent["type"] if isinstance(ent, dict) or hasattr(ent, "keys") else ent[1]
 
             cols = []
             pk_cols = []
@@ -74,10 +82,35 @@ class SQLQueryEngine:
             id_cols = []
             name_cols = []
 
-            for col in cols_info:
-                cname = col["name"]
-                ctype = col["type"].upper()
-                is_pk = bool(col["pk"])
+            if active_engine == "postgresql":
+                cur.execute(
+                    """
+                    SELECT column_name, data_type
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = %s
+                    ORDER BY ordinal_position;
+                    """,
+                    (tname,),
+                )
+                cols_info = cur.fetchall()
+                cur.execute(
+                    """
+                    SELECT kcu.column_name
+                    FROM information_schema.table_constraints tc
+                    JOIN information_schema.key_column_usage kcu
+                      ON tc.constraint_name = kcu.constraint_name
+                     AND tc.table_schema = kcu.table_schema
+                    WHERE tc.table_schema = 'public' AND tc.table_name = %s AND tc.constraint_type = 'PRIMARY KEY';
+                    """,
+                    (tname,),
+                )
+                pk_set = {r[0] for r in cur.fetchall()}
+                parsed_cols = [(c[0], str(c[1]).upper(), c[0] in pk_set) for c in cols_info]
+            else:
+                cur.execute(f'PRAGMA table_info("{tname}");')
+                parsed_cols = [(col["name"], col["type"].upper(), bool(col["pk"])) for col in cur.fetchall()]
+
+            for cname, ctype, is_pk in parsed_cols:
                 cols.append({"name": cname, "type": ctype, "pk": is_pk})
                 if is_pk:
                     pk_cols.append(cname)

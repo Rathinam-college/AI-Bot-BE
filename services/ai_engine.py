@@ -408,6 +408,239 @@ Return STRICT JSON ONLY matching:
             "db_metrics": metrics,
         }
 
+    @staticmethod
+    def _build_mirrored_backup_context(
+        c: Any,
+        tables: set,
+        is_pg: bool,
+        combined_lower: str,
+        terms: List[str],
+    ) -> Tuple[List[str], List[str], int]:
+        """
+        Dynamically introspect ALL mirrored backup tables in PostgreSQL (created directly
+        from backup SQL files with zero manual data injection) and extract:
+          - Live schema & exact row counts
+          - Dynamic cross-table summaries (Departments, Tasks, Routine Work, Staff, Self Tasks, Logs)
+          - Keyword-matched rows across every mirrored table safely (masking sensitive credentials)
+        """
+        backup_facts: List[str] = []
+        backup_records: List[str] = []
+        mirrored_total_rows = 0
+
+        core_and_system_tables = {
+            "software_records", "sync_history", "sql_file_tracking", "backup_sync_log",
+            "users", "user_sessions", "chat_sessions", "chat_messages",
+            "cctv_biometrics", "cctv_cameras", "cctv_nvrs", "cctv_switches", "cctv_tickets",
+            "food_inventory", "food_items", "food_material_requests", "food_procurement",
+            "food_purchase_requests", "food_vendors",
+            "transport_fuel_entries", "transport_renewals", "transport_services", "transport_vehicles",
+        }
+        boilerplate_tables = {
+            "auth_group", "auth_group_permissions", "auth_permission",
+            "django_admin_log", "django_content_type", "django_migrations", "django_session",
+            "tasks_user_groups", "tasks_user_user_permissions", "tasks_userdevice", "tasks_usersessionlog",
+        }
+        sensitive_cols = {"password", "password_hash", "session_key", "session_data", "device_token", "token"}
+
+        mirrored_tables = sorted(t for t in tables if t not in core_and_system_tables and t not in boilerplate_tables)
+        if not mirrored_tables:
+            return backup_facts, backup_records, 0
+
+        table_counts: Dict[str, int] = {}
+        for t in mirrored_tables:
+            try:
+                c.execute(f'SELECT COUNT(*) FROM "{t}";')
+                cnt = int(c.fetchone()[0])
+                table_counts[t] = cnt
+                mirrored_total_rows += cnt
+            except Exception:
+                pass
+
+        if mirrored_total_rows == 0:
+            return backup_facts, backup_records, 0
+
+        backup_facts.append("\n### 🗄️ MIRRORED BACKUP DATABASE TABLES (AUTO-SYNCED FROM BACKUP SQL):")
+        for t, cnt in table_counts.items():
+            backup_facts.append(f"- **`{t}`**: `{cnt:,}` rows")
+
+        # 1. Dynamic Task & Departmental Operations Intelligence (if tasks_* tables exist)
+        if "tasks_department" in tables:
+            try:
+                c.execute("""
+                    SELECT d.id, d.name, d.code, d.description,
+                           COUNT(t.id) as task_count,
+                           SUM(CASE WHEN UPPER(COALESCE(t.status, '')) IN ('IN_PROGRESS', 'OPEN', 'PENDING') THEN 1 ELSE 0 END) as active_count,
+                           SUM(CASE WHEN UPPER(COALESCE(t.status, '')) IN ('CLOSED', 'COMPLETED', 'DONE') THEN 1 ELSE 0 END) as closed_count
+                    FROM tasks_department d
+                    LEFT JOIN tasks_task t ON t.department_id = d.id
+                    GROUP BY d.id, d.name, d.code, d.description
+                    ORDER BY task_count DESC, d.name ASC;
+                """)
+                dept_rows = c.fetchall()
+                if dept_rows:
+                    backup_facts.append("\n#### 🏢 BACKUP DEPARTMENTS (`tasks_department`) & TASK LOAD:")
+                    for dr in dept_rows:
+                        backup_facts.append(
+                            f"- **{dr['name']}** (Code: `{dr['code']}`, ID: `{dr['id']}`): "
+                            f"`{dr['task_count']}` total tasks (`{dr['active_count'] or 0}` active, `{dr['closed_count'] or 0}` closed)"
+                            + (f" — {dr['description']}" if dr['description'] else "")
+                        )
+            except Exception as exc:
+                logger.warning(f"tasks_department summary skipped: {exc}")
+
+        if "tasks_task" in tables:
+            try:
+                c.execute("""
+                    SELECT UPPER(COALESCE(status, 'UNKNOWN')) as st, UPPER(COALESCE(priority, 'NORMAL')) as pr, COUNT(*) as cnt
+                    FROM tasks_task
+                    GROUP BY UPPER(COALESCE(status, 'UNKNOWN')), UPPER(COALESCE(priority, 'NORMAL'))
+                    ORDER BY cnt DESC;
+                """)
+                st_rows = c.fetchall()
+                if st_rows:
+                    backup_facts.append("\n#### ✅ TASK STATUS & PRIORITY BREAKDOWN (`tasks_task`):")
+                    for sr in st_rows:
+                        backup_facts.append(f"- Status `{sr['st']}` | Priority `{sr['pr']}`: **{sr['cnt']}** tasks")
+
+                # Include recent & high-priority tasks joined with department & assignee
+                user_join = "LEFT JOIN tasks_user u ON t.assigned_to_id = u.id" if "tasks_user" in tables else ""
+                user_select = ", COALESCE(NULLIF(TRIM(CONCAT(u.first_name, ' ', u.last_name)), ''), u.username) as assignee_name" if "tasks_user" in tables else ""
+                dept_join = "LEFT JOIN tasks_department d ON t.department_id = d.id" if "tasks_department" in tables else ""
+                dept_select = ", d.name as department_name" if "tasks_department" in tables else ""
+
+                c.execute(f"""
+                    SELECT t.id, t.title, t.description, t.priority, t.status, t.due_date,
+                           t.gm_feedback_notes, t.is_gm_own_task, t.created_at, t.closed_at
+                           {dept_select} {user_select}
+                    FROM tasks_task t
+                    {dept_join}
+                    {user_join}
+                    ORDER BY t.updated_at DESC
+                    LIMIT 30;
+                """)
+                recent_tasks = c.fetchall()
+                if recent_tasks:
+                    backup_records.append("\n#### 📋 RECENT TASKS FROM BACKUP (`tasks_task`):")
+                    for tk in recent_tasks:
+                        row_d = dict(tk)
+                        backup_records.append(f"- [tasks_task] ID: {row_d.get('id')} | Title: **{row_d.get('title')}** | Dept: `{row_d.get('department_name', 'N/A')}` | Assignee: `{row_d.get('assignee_name', 'Unassigned')}` | Priority: `{row_d.get('priority')}` | Status: **{row_d.get('status')}** | Due: `{row_d.get('due_date')}` | Desc: `{str(row_d.get('description') or '')[:180]}`")
+            except Exception as exc:
+                logger.warning(f"tasks_task summary skipped: {exc}")
+
+        if "tasks_routineworkitem" in tables:
+            try:
+                user_join = "LEFT JOIN tasks_user u ON r.assigned_to_id = u.id" if "tasks_user" in tables else ""
+                user_select = ", COALESCE(NULLIF(TRIM(CONCAT(u.first_name, ' ', u.last_name)), ''), u.username) as assignee_name" if "tasks_user" in tables else ""
+                dept_join = "LEFT JOIN tasks_department d ON r.department_id = d.id" if "tasks_department" in tables else ""
+                dept_select = ", d.name as department_name" if "tasks_department" in tables else ""
+
+                c.execute(f"""
+                    SELECT r.id, r.title, r.description, r.frequency, r.priority, r.target_time, r.is_active,
+                           r.last_completed_at, r.completion_notes
+                           {dept_select} {user_select}
+                    FROM tasks_routineworkitem r
+                    {dept_join}
+                    {user_join}
+                    ORDER BY r.id ASC
+                    LIMIT 50;
+                """)
+                r_items = c.fetchall()
+                if r_items:
+                    backup_facts.append(f"\n#### 🔁 ROUTINE WORK ITEMS (`tasks_routineworkitem`, `{len(r_items)}` items):")
+                    for ri in r_items:
+                        rd = dict(ri)
+                        backup_facts.append(
+                            f"- **#{rd.get('id')} {rd.get('title')}**: Freq `{rd.get('frequency')}` | Priority `{rd.get('priority')}` | "
+                            f"Target `{rd.get('target_time') or 'N/A'}` | Dept `{rd.get('department_name', 'N/A')}` | "
+                            f"Assignee `{rd.get('assignee_name', 'Unassigned')}` | Active `{rd.get('is_active')}`"
+                        )
+            except Exception as exc:
+                logger.warning(f"tasks_routineworkitem summary skipped: {exc}")
+
+        if "tasks_user" in tables:
+            try:
+                dept_join = "LEFT JOIN tasks_department d ON u.department_id = d.id" if "tasks_department" in tables else ""
+                dept_select = ", d.name as department_name" if "tasks_department" in tables else ""
+                c.execute(f"""
+                    SELECT u.id, u.username, u.first_name, u.last_name, u.email, u.role, u.job_title, u.phone, u.is_active
+                           {dept_select}
+                    FROM tasks_user u
+                    {dept_join}
+                    ORDER BY u.id ASC
+                    LIMIT 50;
+                """)
+                u_rows = c.fetchall()
+                if u_rows:
+                    backup_facts.append(f"\n#### 👥 STAFF & USER DIRECTORY (`tasks_user`, `{len(u_rows)}` users):")
+                    for ur in u_rows:
+                        ud = dict(ur)
+                        full = f"{ud.get('first_name') or ''} {ud.get('last_name') or ''}".strip() or ud.get('username')
+                        backup_facts.append(
+                            f"- **{full}** (`@{ud.get('username')}` | Role: `{ud.get('role')}` | Title: `{ud.get('job_title') or 'Staff'}` | "
+                            f"Dept: `{ud.get('department_name', 'N/A')}` | Email: `{ud.get('email')}` | Phone: `{ud.get('phone') or 'N/A'}`)"
+                        )
+            except Exception as exc:
+                logger.warning(f"tasks_user summary skipped: {exc}")
+
+        if "tasks_selftask" in tables:
+            try:
+                c.execute("SELECT id, title, description, priority, status, due_date, is_completed FROM tasks_selftask ORDER BY updated_at DESC LIMIT 25;")
+                st_items = c.fetchall()
+                if st_items:
+                    backup_facts.append(f"\n#### 📌 PERSONAL / SELF TASKS (`tasks_selftask`, showing up to 25 of {table_counts.get('tasks_selftask', len(st_items))}):")
+                    for si in st_items:
+                        sd = dict(si)
+                        backup_facts.append(f"- [SelfTask #{sd.get('id')}] **{sd.get('title')}** | Status: `{sd.get('status')}` | Priority: `{sd.get('priority')}` | Due: `{sd.get('due_date')}`")
+            except Exception:
+                pass
+
+        # 2. Universal Dynamic Keyword Search Across ALL Mirrored Backup Tables
+        # (Ensures future tables like rgu_cctv, rgu_food_db, rgu_power_db, rgu_water_db are immediately searchable)
+        search_terms = [t for t in terms if len(t) >= 3][:6]
+        high_noise_tables = {"tasks_dispatchedemaillog", "tasks_notification"}
+        if search_terms and is_pg:
+            seen_backup_keys = set()
+            for t in mirrored_tables:
+                if t in high_noise_tables and not any(k in combined_lower for k in ["email", "notification", "alert", "dispatched", "mail"]):
+                    continue
+                if table_counts.get(t, 0) == 0:
+                    continue
+                try:
+                    c.execute(
+                        """
+                        SELECT column_name, data_type
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = ?
+                        ORDER BY ordinal_position;
+                        """,
+                        (t,),
+                    )
+                    cols_info = c.fetchall()
+                    safe_cols = [r[0] for r in cols_info if r[0].lower() not in sensitive_cols]
+                    searchable_cols = [
+                        r[0] for r in cols_info
+                        if r[0].lower() not in sensitive_cols
+                        and any(dt in str(r[1]).lower() for dt in ["char", "text", "json", "date", "time", "int", "num"])
+                    ][:10]
+                    if not safe_cols or not searchable_cols:
+                        continue
+
+                    select_list = ", ".join(f'"{col}"' for col in safe_cols[:14])
+                    for term in search_terms[:4]:
+                        like_clauses = " OR ".join(f'CAST("{col}" AS TEXT) ILIKE ?' for col in searchable_cols)
+                        params = tuple([f"%{term}%"] * len(searchable_cols))
+                        c.execute(f'SELECT {select_list} FROM "{t}" WHERE {like_clauses} LIMIT 12;', params)
+                        for row in c.fetchall():
+                            rd = {k: (str(v)[:200] if v is not None else None) for k, v in dict(row).items() if v not in (None, "")}
+                            rec_key = f"{t}:{rd.get('id', json.dumps(rd, sort_keys=True)[:80])}"
+                            if rec_key not in seen_backup_keys:
+                                seen_backup_keys.add(rec_key)
+                                backup_records.append(f"- [Backup Table `{t}`] {json.dumps(rd, ensure_ascii=False)}")
+                except Exception as exc:
+                    logger.debug(f"Dynamic search skipped for table '{t}': {exc}")
+
+        return backup_facts, backup_records, mirrored_total_rows
+
     def build_ground_truth_context(
         self,
         user_message: str = "",
@@ -957,6 +1190,21 @@ Return STRICT JSON ONLY matching:
                         seen_ids.add(rid)
                         relevant_records.append(f"- [{r['source_app']}] ID: {rid} | Type: {r['entity_type']} | Details: {json.loads(r['payload_json'])}")
 
+            # 6. Mirrored Backup SQL Tables Intelligence (Zero Manual Injection - 100% Live DB)
+            backup_facts, backup_records, mirrored_rows = self._build_mirrored_backup_context(
+                c=c,
+                tables=tables,
+                is_pg=is_pg,
+                combined_lower=combined_lower,
+                terms=terms,
+            )
+            if backup_facts:
+                sql_facts.extend(backup_facts)
+            if backup_records:
+                relevant_records.extend(backup_records)
+            if mirrored_rows > 0:
+                total_records = max(total_records, total_records + mirrored_rows)
+
             conn.close()
 
             dept_summary = "\n".join(breakdown_lines) if breakdown_lines else "None"
@@ -1476,7 +1724,10 @@ Return STRICT JSON ONLY matching:
             "  * Report exact camera codes, locations (Block, Floor), IP addresses, resolution, NVR recording channels, online/offline status, switch ports, and technician assignments.\n"
             "  * For maintenance tickets, report ticket numbers, exact issue descriptions, affected blocks, priority, technician, and current resolution workflows.\n"
             "- TRANSPORT FLEET & LOGISTICS:\n"
-            "  * Provide complete bus dossiers: Vehicle Registration (e.g. TN-38-N-1234), Bus #, Route Name, Capacity, Driver Name & Contact Phone, Fuel Consumption / Mileage, and FC / Insurance validity.\n\n"
+            "  * Provide complete bus dossiers: Vehicle Registration (e.g. TN-38-N-1234), Bus #, Route Name, Capacity, Driver Name & Contact Phone, Fuel Consumption / Mileage, and FC / Insurance validity.\n"
+            "- MIRRORED BACKUP TABLES & TASK OPERATIONS (`tasks_*` & synced SQL backups):\n"
+            "  * When asked about departments, tasks, routine work items, self-tasks, staff roles, comments, or activity logs synced from HexTorq backup archives, ALWAYS cite the exact live records from the mirrored PostgreSQL tables (`tasks_department`, `tasks_task`, `tasks_routineworkitem`, `tasks_selftask`, `tasks_user`, `tasks_activitylog`, etc.) with exact IDs, titles, priorities, statuses, assignees, due dates, and department mappings.\n"
+            "  * Strictly rely only on live facts present in the synchronized database context — never fabricate records or leak password hashes.\n\n"
             f"{context_str}"
         )
 

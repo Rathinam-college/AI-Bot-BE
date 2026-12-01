@@ -518,14 +518,31 @@ async def get_dashboard_summary():
 async def trigger_refresh_point_sync():
     """
     Trigger the Refresh Point & Data Ingestion Engine:
-      1. Concurrently queries Software 1, 2, and 3 using asyncio.gather.
-      2. Authenticates each software independently via AuthManager with auto 401 retry.
-      3. Performs deterministic SHA-256 Differential Upsert into SQLite (database/app_data.db).
-      4. Logs results into sync_history.
-      5. Returns live sync metrics and per-software breakdown.
+      1. Syncs latest HexTorq Cloud Console backup ZIP (if configured) with exact PostgreSQL table mirroring.
+      2. Concurrently queries configured target apps using asyncio.gather.
+      3. Performs deterministic SHA-256 Differential Upsert with zero duplicates.
+      4. Returns live sync metrics and per-software breakdown.
     """
     try:
         sync_result = await sync_engine.sync_all_targets()
+
+        hextorq_res = None
+        try:
+            from services.hextorq_backup_sync import hextorq_backup_sync
+            if hextorq_backup_sync.is_configured():
+                hextorq_res = await hextorq_backup_sync.sync_latest_backup(trigger_fresh=False, force=False)
+                sync_result["totals"]["inserted"] += hextorq_res.get("rows_inserted", 0)
+                sync_result["totals"]["updated"] += hextorq_res.get("rows_updated", 0)
+                sync_result["totals"]["skipped"] += hextorq_res.get("rows_skipped", 0)
+                sync_result["totals"]["fetched"] += (
+                    hextorq_res.get("rows_inserted", 0)
+                    + hextorq_res.get("rows_updated", 0)
+                    + hextorq_res.get("rows_skipped", 0)
+                )
+        except Exception as hx_exc:
+            logger.warning(f"HexTorq sync step during /refresh encountered error: {hx_exc}")
+            hextorq_res = {"status": "error", "message": str(hx_exc)}
+
         metrics = get_multi_db_metrics_summary()
         return {
             "status": sync_result["status"],
@@ -533,6 +550,7 @@ async def trigger_refresh_point_sync():
             "totals": sync_result["totals"],
             "per_software": sync_result["per_software"],
             "failed_apps": sync_result["failed_apps"],
+            "hextorq_backup": hextorq_res,
             "db_metrics": metrics,
         }
     except Exception as exc:
@@ -541,6 +559,37 @@ async def trigger_refresh_point_sync():
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Refresh sync failed: {str(exc)}",
         )
+
+
+@api_router.post("/sync/hextorq-backup")
+async def trigger_hextorq_backup_sync(
+    trigger_fresh: bool = Query(default=False, description="Trigger a brand new backup on HexTorq before downloading"),
+    force: bool = Query(default=False, description="Force re-mirroring even if archive hash already synced"),
+):
+    """Fetch latest HexTorq Cloud Console backup ZIP and mirror exact tables into PostgreSQL."""
+    try:
+        from services.hextorq_backup_sync import hextorq_backup_sync
+        result = await hextorq_backup_sync.sync_latest_backup(trigger_fresh=trigger_fresh, force=force)
+        return result
+    except Exception as exc:
+        logger.error(f"Error syncing HexTorq backup: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"HexTorq backup sync failed: {str(exc)}")
+
+
+@api_router.get("/sync/hextorq-status")
+async def get_hextorq_backup_status():
+    """Retrieve mirrored backup tables, exact PostgreSQL row counts, and sync history."""
+    try:
+        from services.backup_sql_mirror import get_mirrored_tables_overview
+        from services.hextorq_backup_sync import hextorq_backup_sync
+        return {
+            "status": "success",
+            "configured": hextorq_backup_sync.is_configured(),
+            "overview": get_mirrored_tables_overview(),
+        }
+    except Exception as exc:
+        logger.error(f"Error retrieving HexTorq backup status: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @api_router.post("/chat", response_model=ChatResponse)
@@ -772,17 +821,54 @@ async def upload_sql_backup_file(file: UploadFile = File(...), authorization: Op
     user = await get_current_user_optional(authorization)
     if user and user.get("role") != "admin" and "upload_sql" not in user.get("permissions", []):
         raise HTTPException(status_code=403, detail="Forbidden: SQL upload and ingestion permission required.")
-    if not file.filename.lower().endswith(".sql"):
-        raise HTTPException(status_code=400, detail="Only .sql database dump files are supported.")
+    if not (file.filename.lower().endswith(".sql") or file.filename.lower().endswith(".zip")):
+        raise HTTPException(status_code=400, detail="Only .sql or .zip backup files are supported.")
 
     upload_dir = Path("uploads")
     upload_dir.mkdir(parents=True, exist_ok=True)
-    saved_path = upload_dir / file.filename
+    saved_path = upload_dir / Path(file.filename).name
 
     with open(saved_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
     try:
+        if file.filename.lower().endswith(".zip"):
+            from services.backup_sql_mirror import ingest_backup_zip
+            zip_res = ingest_backup_zip(str(saved_path), archive_name=file.filename)
+            ai_engine.refresh_context()
+            metrics = get_multi_db_metrics_summary()
+            inserted = zip_res.get("rows_inserted", 0)
+            updated = zip_res.get("rows_updated", 0)
+            skipped = zip_res.get("rows_skipped", 0)
+            discovered = inserted + updated + skipped
+            totals = {
+                "fetched": discovered,
+                "inserted": inserted,
+                "updated": updated,
+                "skipped": skipped,
+            }
+            return {
+                "status": "success",
+                "message": f"Backup ZIP '{file.filename}' mirrored: {zip_res.get('tables_synced', 0)} tables, +{inserted} inserted, ~{updated} updated, ={skipped} skipped.",
+                "filename": file.filename,
+                "department": "BackupMirror",
+                "discovered": discovered,
+                "inserted": inserted,
+                "updated": updated,
+                "skipped": skipped,
+                "totals": totals,
+                "per_software": {"BackupMirror": totals},
+                "zip_details": zip_res,
+                "db_metrics": metrics,
+            }
+
+        from services.backup_sql_mirror import mirror_sql_dump_to_postgres
+        mirror_res = None
+        try:
+            mirror_res = mirror_sql_dump_to_postgres(str(saved_path))
+        except Exception as m_exc:
+            logger.warning(f"Backup schema mirror skipped for {file.filename}: {m_exc}")
+
         from services.sql_analyzer import process_sql_file
         ingest_res = process_sql_file(str(saved_path))
         ai_engine.refresh_context()

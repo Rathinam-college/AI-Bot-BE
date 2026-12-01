@@ -428,6 +428,24 @@ def init_postgres_db() -> None:
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_pg_chat_msg_session ON chat_messages(session_id);
+
+                CREATE TABLE IF NOT EXISTS backup_sync_log (
+                    id SERIAL PRIMARY KEY,
+                    backup_id VARCHAR(128),
+                    archive_name VARCHAR(256),
+                    source_db_name VARCHAR(128),
+                    sql_filename VARCHAR(256),
+                    content_sha256 VARCHAR(64) NOT NULL,
+                    tables_synced INT DEFAULT 0,
+                    rows_inserted INT DEFAULT 0,
+                    rows_updated INT DEFAULT 0,
+                    rows_skipped INT DEFAULT 0,
+                    status VARCHAR(32) DEFAULT 'SUCCESS',
+                    details_json TEXT,
+                    synced_at TIMESTAMP WITH TIME ZONE NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_pg_backup_sync_hash ON backup_sync_log(content_sha256);
+                CREATE INDEX IF NOT EXISTS idx_pg_backup_sync_bid ON backup_sync_log(backup_id);
             """)
 
             # 8. Seed default accounts if users table is empty

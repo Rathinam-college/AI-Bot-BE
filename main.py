@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import sys
@@ -61,7 +62,17 @@ async def lifespan(app: FastAPI):
     else:
         logger.warning("[STARTUP AI CHECK] No Gemini API key configured. Running in local grounding fallback mode.")
 
+    # Start automated daily HexTorq backup ZIP fetcher & PostgreSQL schema mirror scheduler
+    from services.hextorq_backup_sync import run_daily_hextorq_scheduler
+    scheduler_task = asyncio.create_task(run_daily_hextorq_scheduler())
+
     yield
+
+    scheduler_task.cancel()
+    try:
+        await scheduler_task
+    except asyncio.CancelledError:
+        pass
     logger.info("Chatbot backend application shutting down.")
 
 

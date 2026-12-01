@@ -504,7 +504,7 @@ Return STRICT JSON ONLY matching:
 
                 # Include recent & high-priority tasks joined with department & assignee
                 user_join = "LEFT JOIN tasks_user u ON t.assigned_to_id = u.id" if "tasks_user" in tables else ""
-                user_select = ", COALESCE(NULLIF(TRIM(CONCAT(u.first_name, ' ', u.last_name)), ''), u.username) as assignee_name" if "tasks_user" in tables else ""
+                user_select = ", COALESCE(NULLIF(TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')), ''), u.username) as assignee_name" if "tasks_user" in tables else ""
                 dept_join = "LEFT JOIN tasks_department d ON t.department_id = d.id" if "tasks_department" in tables else ""
                 dept_select = ", d.name as department_name" if "tasks_department" in tables else ""
 
@@ -530,7 +530,7 @@ Return STRICT JSON ONLY matching:
         if "tasks_routineworkitem" in tables:
             try:
                 user_join = "LEFT JOIN tasks_user u ON r.assigned_to_id = u.id" if "tasks_user" in tables else ""
-                user_select = ", COALESCE(NULLIF(TRIM(CONCAT(u.first_name, ' ', u.last_name)), ''), u.username) as assignee_name" if "tasks_user" in tables else ""
+                user_select = ", COALESCE(NULLIF(TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')), ''), u.username) as assignee_name" if "tasks_user" in tables else ""
                 dept_join = "LEFT JOIN tasks_department d ON r.department_id = d.id" if "tasks_department" in tables else ""
                 dept_select = ", d.name as department_name" if "tasks_department" in tables else ""
 
@@ -595,10 +595,10 @@ Return STRICT JSON ONLY matching:
                 pass
 
         # 2. Universal Dynamic Keyword Search Across ALL Mirrored Backup Tables
-        # (Ensures future tables like rgu_cctv, rgu_food_db, rgu_power_db, rgu_water_db are immediately searchable)
+        # (Works on both PostgreSQL & SQLite; ensures all current & future backup tables are searchable)
         search_terms = [t for t in terms if len(t) >= 3][:6]
         high_noise_tables = {"tasks_dispatchedemaillog", "tasks_notification"}
-        if search_terms and is_pg:
+        if search_terms:
             seen_backup_keys = set()
             for t in mirrored_tables:
                 if t in high_noise_tables and not any(k in combined_lower for k in ["email", "notification", "alert", "dispatched", "mail"]):
@@ -606,28 +606,34 @@ Return STRICT JSON ONLY matching:
                 if table_counts.get(t, 0) == 0:
                     continue
                 try:
-                    c.execute(
-                        """
-                        SELECT column_name, data_type
-                        FROM information_schema.columns
-                        WHERE table_schema = 'public' AND table_name = ?
-                        ORDER BY ordinal_position;
-                        """,
-                        (t,),
-                    )
-                    cols_info = c.fetchall()
-                    safe_cols = [r[0] for r in cols_info if r[0].lower() not in sensitive_cols]
+                    if is_pg:
+                        c.execute(
+                            """
+                            SELECT column_name, data_type
+                            FROM information_schema.columns
+                            WHERE table_schema = 'public' AND table_name = ?
+                            ORDER BY ordinal_position;
+                            """,
+                            (t,),
+                        )
+                        cols_info = [(r[0], str(r[1])) for r in c.fetchall()]
+                    else:
+                        c.execute(f'PRAGMA table_info("{t}");')
+                        cols_info = [(r["name"], str(r["type"])) for r in c.fetchall()]
+
+                    safe_cols = [cname for cname, _ in cols_info if cname.lower() not in sensitive_cols]
                     searchable_cols = [
-                        r[0] for r in cols_info
-                        if r[0].lower() not in sensitive_cols
-                        and any(dt in str(r[1]).lower() for dt in ["char", "text", "json", "date", "time", "int", "num"])
+                        cname for cname, dtype in cols_info
+                        if cname.lower() not in sensitive_cols
+                        and (not is_pg or any(dt in dtype.lower() for dt in ["char", "text", "json", "date", "time", "int", "num"]))
                     ][:10]
                     if not safe_cols or not searchable_cols:
                         continue
 
                     select_list = ", ".join(f'"{col}"' for col in safe_cols[:14])
+                    like_op = "ILIKE" if is_pg else "LIKE"
                     for term in search_terms[:4]:
-                        like_clauses = " OR ".join(f'CAST("{col}" AS TEXT) ILIKE ?' for col in searchable_cols)
+                        like_clauses = " OR ".join(f'CAST("{col}" AS TEXT) {like_op} ?' for col in searchable_cols)
                         params = tuple([f"%{term}%"] * len(searchable_cols))
                         c.execute(f'SELECT {select_list} FROM "{t}" WHERE {like_clauses} LIMIT 12;', params)
                         for row in c.fetchall():
@@ -704,8 +710,8 @@ Return STRICT JSON ONLY matching:
         try:
             conn = get_connection(db_path)
             c = conn.cursor()
-            active_engine = get_active_db_engine()
-            is_pg = active_engine == "postgresql" or "postgres" in type(conn).__name__.lower()
+            is_pg = "postgres" in type(conn).__name__.lower()
+            active_engine = "postgresql" if is_pg else "sqlite"
 
             if is_pg:
                 c.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")

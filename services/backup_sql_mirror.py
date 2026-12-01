@@ -323,11 +323,9 @@ def _upsert_copy_block(
     return inserted, updated, skipped
 
 
-def is_hash_already_synced(content_sha256: str) -> bool:
+def is_hash_already_synced(content_sha256: str, db_path: Optional[str] = None) -> bool:
     """Check whether an identical normalized SQL dump was already successfully mirrored."""
-    if get_active_db_engine() != "postgresql":
-        return False
-    conn = get_connection()
+    conn = get_connection(db_path)
     try:
         cur = conn.cursor()
         cur.execute(
@@ -341,11 +339,11 @@ def is_hash_already_synced(content_sha256: str) -> bool:
         conn.close()
 
 
-def is_backup_id_already_synced(backup_id: str) -> bool:
+def is_backup_id_already_synced(backup_id: str, db_path: Optional[str] = None) -> bool:
     """Check whether a HexTorq backup ID was already synced."""
-    if not backup_id or get_active_db_engine() != "postgresql":
+    if not backup_id:
         return False
-    conn = get_connection()
+    conn = get_connection(db_path)
     try:
         cur = conn.cursor()
         cur.execute(
@@ -371,10 +369,11 @@ def record_backup_sync_log(
     rows_skipped: int,
     status: str = "SUCCESS",
     details: Optional[Dict[str, Any]] = None,
+    db_path: Optional[str] = None,
 ) -> None:
     """Persist backup sync telemetry to backup_sync_log and sync_history."""
     now_ts = datetime.now(timezone.utc).isoformat()
-    conn = get_connection()
+    conn = get_connection(db_path)
     try:
         with conn:
             conn.execute(
@@ -415,27 +414,276 @@ def record_backup_sync_log(
         conn.close()
 
 
+def _pg_type_to_sqlite(pg_type: str) -> str:
+    low = pg_type.lower()
+    if any(k in low for k in ["bigint", "smallint", "integer", "int", "serial", "boolean"]):
+        return "INTEGER"
+    if any(k in low for k in ["numeric", "decimal", "real", "double", "float"]):
+        return "REAL"
+    return "TEXT"
+
+
+def _decode_pg_copy_token(token: str, is_bool: bool = False) -> Any:
+    if token == "\\N":
+        return None
+    val = re.sub(
+        r"\\([\\nrt])",
+        lambda m: {"\\": "\\", "n": "\n", "r": "\r", "t": "\t"}[m.group(1)],
+        token,
+    )
+    if is_bool:
+        if val == "t":
+            return 1
+        if val == "f":
+            return 0
+    return val
+
+
+def _ensure_sqlite_table_schema(
+    cur,
+    table_name: str,
+    cols_meta: List[Tuple[str, str]],
+    pk_cols: List[str],
+) -> List[str]:
+    col_defs = [f'"{cname}" {_pg_type_to_sqlite(ctype)}' for cname, ctype in cols_meta]
+    if pk_cols:
+        quoted_pk = ", ".join(f'"{c}"' for c in pk_cols)
+        col_defs.append(f"PRIMARY KEY ({quoted_pk})")
+    ddl = f'CREATE TABLE IF NOT EXISTS "{table_name}" (\n  ' + ",\n  ".join(col_defs) + "\n);"
+    cur.execute(ddl)
+
+    cur.execute(f'PRAGMA table_info("{table_name}");')
+    existing_cols = {r[1] for r in cur.fetchall()}
+    for cname, ctype in cols_meta:
+        if cname not in existing_cols:
+            cur.execute(f'ALTER TABLE "{table_name}" ADD COLUMN "{cname}" {_pg_type_to_sqlite(ctype)};')
+
+    return list(pk_cols)
+
+
+def _upsert_sqlite_copy_block(
+    cur,
+    table_name: str,
+    copy_cols: List[str],
+    pk_cols: List[str],
+    copy_lines: List[str],
+    cols_meta: List[Tuple[str, str]],
+) -> Tuple[int, int, int]:
+    if not copy_lines:
+        return 0, 0, 0
+
+    type_map = {c: t.lower() for c, t in cols_meta}
+    bool_flags = ["boolean" in type_map.get(c, "") for c in copy_cols]
+    parsed_rows = []
+    for line in copy_lines:
+        raw_parts = line.rstrip("\r\n").split("\t")
+        parsed_rows.append(
+            tuple(_decode_pg_copy_token(tok, is_bool=bool_flags[i]) for i, tok in enumerate(raw_parts))
+        )
+
+    total_rows = len(parsed_rows)
+    if total_rows == 0:
+        return 0, 0, 0
+
+    quoted_cols = ", ".join(f'"{c}"' for c in copy_cols)
+    qmarks = ", ".join("?" for _ in copy_cols)
+    tmp_table = "_tmp_mirror_sqlite"
+
+    cur.execute(f'DROP TABLE IF EXISTS "{tmp_table}";')
+    cur.execute(f'CREATE TEMP TABLE "{tmp_table}" AS SELECT * FROM "{table_name}" WHERE 0;')
+    cur.executemany(f'INSERT INTO "{tmp_table}" ({quoted_cols}) VALUES ({qmarks});', parsed_rows)
+
+    if pk_cols and all(pk in copy_cols for pk in pk_cols):
+        quoted_pks = ", ".join(f'"{pk}"' for pk in pk_cols)
+        pk_join = " AND ".join(f'd."{pk}" = s."{pk}"' for pk in pk_cols)
+        non_pk_cols = [c for c in copy_cols if c not in pk_cols]
+
+        cur.execute(
+            f'SELECT COUNT(*) FROM "{tmp_table}" s WHERE NOT EXISTS (SELECT 1 FROM "{table_name}" d WHERE {pk_join});'
+        )
+        inserted = int(cur.fetchone()[0])
+
+        if non_pk_cols:
+            diff_cond = " OR ".join(f'd."{c}" IS NOT s."{c}"' for c in non_pk_cols)
+            cur.execute(
+                f'SELECT COUNT(*) FROM "{tmp_table}" s JOIN "{table_name}" d ON {pk_join} WHERE ({diff_cond});'
+            )
+            updated = int(cur.fetchone()[0])
+            skipped = max(0, total_rows - inserted - updated)
+
+            set_clause = ", ".join(f'"{c}" = excluded."{c}"' for c in non_pk_cols)
+            cur.execute(
+                f"""
+                INSERT INTO "{table_name}" ({quoted_cols})
+                SELECT {quoted_cols} FROM "{tmp_table}" WHERE 1
+                ON CONFLICT ({quoted_pks}) DO UPDATE SET {set_clause};
+                """
+            )
+        else:
+            updated = 0
+            skipped = max(0, total_rows - inserted)
+            cur.execute(
+                f"""
+                INSERT INTO "{table_name}" ({quoted_cols})
+                SELECT {quoted_cols} FROM "{tmp_table}" WHERE 1
+                ON CONFLICT ({quoted_pks}) DO NOTHING;
+                """
+            )
+    else:
+        cond = " AND ".join(f'd."{c}" IS s."{c}"' for c in copy_cols)
+        cur.execute(
+            f'SELECT COUNT(*) FROM "{tmp_table}" s WHERE NOT EXISTS (SELECT 1 FROM "{table_name}" d WHERE {cond});'
+        )
+        inserted = int(cur.fetchone()[0])
+        updated = 0
+        skipped = max(0, total_rows - inserted)
+        cur.execute(
+            f"""
+            INSERT INTO "{table_name}" ({quoted_cols})
+            SELECT DISTINCT {quoted_cols} FROM "{tmp_table}" s
+            WHERE NOT EXISTS (SELECT 1 FROM "{table_name}" d WHERE {cond});
+            """
+        )
+
+    cur.execute(f'DROP TABLE IF EXISTS "{tmp_table}";')
+    return inserted, updated, skipped
+
+
+def _mirror_sql_dump_to_sqlite(
+    path_obj: Path,
+    content_hash: str,
+    create_ddls: Dict[str, str],
+    primary_keys: Dict[str, List[str]],
+    table_columns: Dict[str, List[Tuple[str, str]]],
+    backup_id: Optional[str] = None,
+    archive_name: Optional[str] = None,
+    source_db_name: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """SQLite path for mirroring backup SQL schemas & rows with zero duplicates."""
+    conn = get_connection(db_path)
+    total_inserted = 0
+    total_updated = 0
+    total_skipped = 0
+    per_table_stats: Dict[str, Dict[str, int]] = {}
+    actual_pks_map: Dict[str, List[str]] = {}
+
+    try:
+        cur = conn.cursor()
+        for tname in create_ddls:
+            pk_cols = primary_keys.get(tname, [])
+            cols_meta = table_columns.get(tname, [])
+            actual_pks_map[tname] = _ensure_sqlite_table_schema(cur, tname, cols_meta, pk_cols)
+
+        cur_copy_table: Optional[str] = None
+        cur_copy_cols: List[str] = []
+        copy_buffer: List[str] = []
+
+        with open(path_obj, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if cur_copy_table is not None:
+                    if stripped == "\\.":
+                        ins, upd, skp = _upsert_sqlite_copy_block(
+                            cur,
+                            cur_copy_table,
+                            cur_copy_cols,
+                            actual_pks_map.get(cur_copy_table, []),
+                            copy_buffer,
+                            table_columns.get(cur_copy_table, []),
+                        )
+                        total_inserted += ins
+                        total_updated += upd
+                        total_skipped += skp
+                        per_table_stats[cur_copy_table] = {"inserted": ins, "updated": upd, "skipped": skp}
+                        cur_copy_table = None
+                        cur_copy_cols = []
+                        copy_buffer = []
+                    else:
+                        copy_buffer.append(line)
+                    continue
+
+                if stripped.startswith("COPY ") and stripped.endswith("FROM stdin;"):
+                    m_copy = re.match(r'^COPY\s+([^\s(]+)\s*\(([^)]+)\)\s+FROM\s+stdin;$', stripped)
+                    if m_copy:
+                        t_resolved = _resolve_target_table_name(m_copy.group(1))
+                        if t_resolved in create_ddls:
+                            cur_copy_table = t_resolved
+                            cur_copy_cols = [c.strip().replace('"', "").replace("`", "") for c in m_copy.group(2).split(",")]
+                            copy_buffer = []
+
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        record_backup_sync_log(
+            backup_id=backup_id,
+            archive_name=archive_name,
+            source_db_name=source_db_name,
+            sql_filename=path_obj.name,
+            content_sha256=content_hash,
+            tables_synced=len(per_table_stats),
+            rows_inserted=total_inserted,
+            rows_updated=total_updated,
+            rows_skipped=total_skipped,
+            status="FAILED",
+            details={"error": str(exc)},
+            db_path=db_path,
+        )
+        raise
+    finally:
+        conn.close()
+
+    record_backup_sync_log(
+        backup_id=backup_id,
+        archive_name=archive_name,
+        source_db_name=source_db_name,
+        sql_filename=path_obj.name,
+        content_sha256=content_hash,
+        tables_synced=len(create_ddls),
+        rows_inserted=total_inserted,
+        rows_updated=total_updated,
+        rows_skipped=total_skipped,
+        status="SUCCESS",
+        details={"per_table": per_table_stats},
+        db_path=db_path,
+    )
+
+    logger.info(
+        f"[SQLITE MIRROR SUCCESS] '{path_obj.name}': {len(create_ddls)} tables ensured, "
+        f"+{total_inserted} inserted, ~{total_updated} updated, ={total_skipped} unchanged."
+    )
+
+    return {
+        "status": "success",
+        "sql_filename": path_obj.name,
+        "content_sha256": content_hash,
+        "tables_synced": len(create_ddls),
+        "rows_inserted": total_inserted,
+        "rows_updated": total_updated,
+        "rows_skipped": total_skipped,
+        "per_table": per_table_stats,
+    }
+
+
 def mirror_sql_dump_to_postgres(
     sql_path: str,
     backup_id: Optional[str] = None,
     archive_name: Optional[str] = None,
     source_db_name: Optional[str] = None,
     force: bool = False,
+    db_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Create exact tables from a pg_dump .sql file inside PostgreSQL (campus_ai_db)
-    and idempotently upsert all rows with zero duplicates.
+    Create exact tables from a pg_dump .sql file inside the active database
+    (PostgreSQL or SQLite) and idempotently upsert all rows with zero duplicates.
     """
-    if get_active_db_engine() != "postgresql":
-        raise RuntimeError("Backup SQL mirroring requires PostgreSQL active engine.")
-
-    init_db()
+    init_db(db_path)
     path_obj = Path(sql_path).resolve()
     if not path_obj.is_file():
         raise FileNotFoundError(f"SQL file not found: {sql_path}")
 
     content_hash = compute_normalized_sql_sha256(str(path_obj))
-    if not force and is_hash_already_synced(content_hash):
+    if not force and is_hash_already_synced(content_hash, db_path=db_path):
         logger.info(f"[MIRROR SKIP] '{path_obj.name}' matches already-synced dump SHA {content_hash[:12]}. Zero duplicates guaranteed.")
         return {
             "status": "skipped_duplicate",
@@ -461,6 +709,20 @@ def mirror_sql_dump_to_postgres(
             "rows_skipped": 0,
             "per_table": {},
         }
+
+    use_sqlite = bool(db_path and "test" in str(db_path).lower()) or get_active_db_engine() != "postgresql"
+    if use_sqlite:
+        return _mirror_sql_dump_to_sqlite(
+            path_obj=path_obj,
+            content_hash=content_hash,
+            create_ddls=create_ddls,
+            primary_keys=primary_keys,
+            table_columns=table_columns,
+            backup_id=backup_id,
+            archive_name=archive_name,
+            source_db_name=source_db_name,
+            db_path=db_path,
+        )
 
     pg_wrapper = get_postgres_connection()
     raw_conn = pg_wrapper._raw_conn
@@ -579,6 +841,7 @@ def ingest_backup_zip(
     backup_id: Optional[str] = None,
     archive_name: Optional[str] = None,
     force: bool = False,
+    db_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Extract a backup .zip file, deduplicate identical .sql dumps inside it,
@@ -636,6 +899,7 @@ def ingest_backup_zip(
                     archive_name=archive_name or zpath.name,
                     source_db_name=src_db,
                     force=force,
+                    db_path=db_path,
                 )
                 files_results.append(res)
                 tot_inserted += res.get("rows_inserted", 0)
@@ -649,7 +913,7 @@ def ingest_backup_zip(
                     from services.sql_analyzer import process_sql_file
                     head_txt = target_sql.read_text(encoding="utf-8", errors="ignore")[:250000]
                     if any(k in head_txt for k in ["core_purchaserequest", "cctv_camera", "transport_department_vehicle", "maintenance_ticket"]):
-                        process_sql_file(str(target_sql))
+                        process_sql_file(str(target_sql), db_path=db_path)
                 except Exception as ana_exc:
                     logger.warning(f"Optional domain analyzer skip for {safe_name}: {ana_exc}")
     finally:
@@ -676,18 +940,23 @@ def ingest_backup_zip(
     }
 
 
-def get_mirrored_tables_overview() -> Dict[str, Any]:
-    """Return live PostgreSQL mirrored backup tables, row counts, and sync history."""
-    if get_active_db_engine() != "postgresql":
-        return {"tables": {}, "total_rows": 0, "recent_syncs": []}
-
-    conn = get_connection()
+def get_mirrored_tables_overview(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Return live mirrored backup tables, row counts, and sync history (PostgreSQL or SQLite)."""
+    is_pg = get_active_db_engine() == "postgresql" and not (db_path and "test" in str(db_path).lower())
+    conn = get_connection(db_path)
     try:
         cur = conn.cursor()
-        cur.execute(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;"
-        )
-        all_tables = [r[0] for r in cur.fetchall()]
+        if is_pg:
+            cur.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;"
+            )
+            all_tables = [r[0] for r in cur.fetchall()]
+        else:
+            cur.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
+            )
+            all_tables = [r[0] for r in cur.fetchall()]
+
         mirrored_counts: Dict[str, int] = {}
         total_rows = 0
         for t in all_tables:

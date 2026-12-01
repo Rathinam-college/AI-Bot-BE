@@ -576,6 +576,68 @@ async def trigger_hextorq_backup_sync(
         raise HTTPException(status_code=500, detail=f"HexTorq backup sync failed: {str(exc)}")
 
 
+class HexTorqConfigRequest(BaseModel):
+    api_url: str = Field(default="https://git-pipeline.metatronhost.in/cloud-console/api")
+    email: str = Field(..., min_length=3)
+    password: str = Field(..., min_length=3)
+    daily_sync_hour: int = Field(default=5, ge=0, le=23)
+    daily_sync_minute: int = Field(default=0, ge=0, le=59)
+    sync_now: bool = Field(default=True)
+
+
+@api_router.post("/sync/hextorq-config")
+async def configure_hextorq_sync(req: HexTorqConfigRequest, authorization: Optional[str] = Header(None)):
+    """
+    Admin-only endpoint to configure HexTorq Cloud Console credentials on the server's
+    .env file and optionally run an immediate backup ZIP sync.
+    """
+    user = await get_current_user_optional(authorization)
+    if not user or user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden: Admin privileges required.")
+
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    existing_lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
+    updates = {
+        "HEXTORQ_API_URL": req.api_url.strip(),
+        "HEXTORQ_EMAIL": req.email.strip(),
+        "HEXTORQ_PASSWORD": req.password.strip(),
+        "HEXTORQ_DAILY_SYNC_HOUR": str(req.daily_sync_hour),
+        "HEXTORQ_DAILY_SYNC_MINUTE": str(req.daily_sync_minute),
+        "HEXTORQ_AUTO_SYNC_ON_STARTUP": "true",
+    }
+
+    new_lines = []
+    seen_keys = set()
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in updates:
+                new_lines.append(f"{k}={updates[k]}")
+                seen_keys.add(k)
+                continue
+        new_lines.append(line)
+
+    for k, v in updates.items():
+        if k not in seen_keys:
+            new_lines.append(f"{k}={v}")
+
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    for k, v in updates.items():
+        os.environ[k] = v
+
+    sync_res = None
+    if req.sync_now:
+        from services.hextorq_backup_sync import hextorq_backup_sync
+        sync_res = await hextorq_backup_sync.sync_latest_backup(trigger_fresh=False, force=False)
+
+    return {
+        "status": "success",
+        "configured": True,
+        "sync_result": sync_res,
+    }
+
+
 @api_router.get("/sync/hextorq-status")
 async def get_hextorq_backup_status():
     """Retrieve mirrored backup tables, exact PostgreSQL row counts, and sync history."""

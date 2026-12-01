@@ -405,6 +405,26 @@ def init_db(db_path: Optional[str] = None) -> None:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_msg_session ON chat_messages(session_id);")
 
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS backup_sync_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    backup_id TEXT,
+                    archive_name TEXT,
+                    source_db_name TEXT,
+                    sql_filename TEXT,
+                    content_sha256 TEXT NOT NULL,
+                    tables_synced INTEGER DEFAULT 0,
+                    rows_inserted INTEGER DEFAULT 0,
+                    rows_updated INTEGER DEFAULT 0,
+                    rows_skipped INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'SUCCESS',
+                    details_json TEXT,
+                    synced_at TIMESTAMP NOT NULL
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_backup_sync_hash ON backup_sync_log(content_sha256);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_backup_sync_bid ON backup_sync_log(backup_id);")
+
             init_default_users(conn)
     finally:
         conn.close()

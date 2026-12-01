@@ -295,6 +295,18 @@ def init_postgres_db() -> None:
                     purchase_type VARCHAR(64),
                     raw_json TEXT
                 );
+                CREATE TABLE IF NOT EXISTS food_monthwise_summary (
+                    id VARCHAR(128) PRIMARY KEY,
+                    item_id VARCHAR(64),
+                    item_name VARCHAR(256),
+                    category_name VARCHAR(128),
+                    unit VARCHAR(32),
+                    month_key VARCHAR(32),
+                    qty NUMERIC(14, 3),
+                    amount NUMERIC(14, 2),
+                    avg_rate NUMERIC(12, 2),
+                    updated_at VARCHAR(64)
+                );
             """)
 
             # 5. Domain tables: CCTV

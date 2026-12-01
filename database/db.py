@@ -245,6 +245,24 @@ def init_db(db_path: Optional[str] = None) -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_food_proc_vendor ON food_procurement(vendor_name);")
 
             conn.execute("""
+                CREATE TABLE IF NOT EXISTS food_monthwise_summary (
+                    id TEXT PRIMARY KEY,
+                    item_id TEXT,
+                    item_name TEXT,
+                    category_name TEXT,
+                    unit TEXT,
+                    month_key TEXT,
+                    qty REAL,
+                    amount REAL,
+                    avg_rate REAL,
+                    updated_at TEXT
+                );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_food_mws_month ON food_monthwise_summary(month_key);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_food_mws_item ON food_monthwise_summary(item_name);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_food_mws_cat ON food_monthwise_summary(category_name);")
+
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS cctv_cameras (
                     id TEXT PRIMARY KEY,
                     camera_code TEXT,

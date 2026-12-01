@@ -544,6 +544,18 @@ async def trigger_refresh_point_sync():
             logger.warning(f"HexTorq sync step during /refresh encountered error: {hx_exc}")
             hextorq_res = {"status": "error", "message": str(hx_exc)}
 
+        food_tracker_res = None
+        try:
+            from services.food_tracker_sync import food_tracker_sync
+            if food_tracker_sync.is_configured():
+                food_tracker_res = await food_tracker_sync.sync_all()
+                ft_total = food_tracker_res.get("total_synced", 0)
+                sync_result["totals"]["updated"] += ft_total
+                sync_result["totals"]["fetched"] += ft_total
+        except Exception as ft_exc:
+            logger.warning(f"Food Tracker sync step during /refresh encountered error: {ft_exc}")
+            food_tracker_res = {"status": "error", "message": str(ft_exc)}
+
         metrics = get_multi_db_metrics_summary()
         return {
             "status": sync_result["status"],
@@ -552,6 +564,7 @@ async def trigger_refresh_point_sync():
             "per_software": sync_result["per_software"],
             "failed_apps": sync_result["failed_apps"],
             "hextorq_backup": hextorq_res,
+            "food_tracker_sync": food_tracker_res,
             "db_metrics": metrics,
         }
     except Exception as exc:
@@ -681,6 +694,89 @@ async def get_hextorq_backup_status():
         }
     except Exception as exc:
         logger.error(f"Error retrieving HexTorq backup status: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+class FoodTrackerConfigRequest(BaseModel):
+    api_url: str = Field(default="https://www.rguedu.in/food_tracker/api")
+    username: Optional[str] = Field(default=None)
+    password: Optional[str] = Field(default=None)
+    token: Optional[str] = Field(default=None)
+    sync_now: bool = Field(default=True)
+
+
+@api_router.post("/sync/food-tracker-config")
+async def configure_food_tracker_sync(req: FoodTrackerConfigRequest, authorization: Optional[str] = Header(None)):
+    """
+    Admin-only endpoint to configure Food Tracker credentials/token in .env
+    and optionally run an immediate live sync from Food Tracker API.
+    """
+    user = await get_current_user_optional(authorization)
+    if not user or user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden: Admin privileges required.")
+
+    updates: Dict[str, str] = {"FOOD_TRACKER_API_URL": req.api_url.strip()}
+    if req.username and req.username.strip():
+        updates["FOOD_TRACKER_USERNAME"] = req.username.strip()
+    if req.password and req.password.strip():
+        updates["FOOD_TRACKER_PASSWORD"] = req.password.strip()
+    if req.token and req.token.strip():
+        updates["FOOD_TRACKER_TOKEN"] = req.token.strip()
+
+    if len(updates) == 1:
+        raise HTTPException(status_code=400, detail="Provide username + password or token.")
+
+    _update_server_env(updates)
+
+    sync_res = None
+    if req.sync_now:
+        from services.food_tracker_sync import food_tracker_sync
+        sync_res = await food_tracker_sync.sync_all()
+
+    return {
+        "status": "success",
+        "configured": True,
+        "sync_result": sync_res,
+    }
+
+
+@api_router.post("/sync/food-tracker")
+async def trigger_food_tracker_sync():
+    """Manually pull exact live data from Rathinam Food Tracker API into local DB."""
+    try:
+        from services.food_tracker_sync import food_tracker_sync
+        return await food_tracker_sync.sync_all()
+    except Exception as exc:
+        logger.error(f"Error syncing Food Tracker data: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Food Tracker sync failed: {str(exc)}")
+
+
+@api_router.get("/sync/food-tracker-status")
+async def get_food_tracker_sync_status():
+    """Inspect Food Tracker sync configuration and exact row counts in DB."""
+    try:
+        from services.food_tracker_sync import food_tracker_sync
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            counts = {}
+            for tbl in ("food_monthwise_summary", "food_procurement", "food_purchase_requests", "food_items", "food_vendors"):
+                try:
+                    cur.execute(f"SELECT COUNT(*) FROM {tbl}")
+                    row = cur.fetchone()
+                    counts[tbl] = int(row[0]) if row else 0
+                except Exception:
+                    counts[tbl] = 0
+        finally:
+            conn.close()
+
+        return {
+            "status": "success",
+            "configured": food_tracker_sync.is_configured(),
+            "table_counts": counts,
+        }
+    except Exception as exc:
+        logger.error(f"Error retrieving Food Tracker sync status: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(exc))
 
 

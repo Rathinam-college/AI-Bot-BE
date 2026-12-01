@@ -248,6 +248,14 @@ async def run_daily_hextorq_scheduler() -> None:
         except Exception as exc:
             logger.error(f"[HEXTORQ SCHEDULER] Startup sync error: {exc}", exc_info=True)
 
+        try:
+            from services.food_tracker_sync import food_tracker_sync
+            if food_tracker_sync.is_configured():
+                ft_res = await food_tracker_sync.sync_all()
+                logger.info(f"[HEXTORQ SCHEDULER] Startup Food Tracker sync: {ft_res.get('status')} ({ft_res.get('total_synced', 0)} rows)")
+        except Exception as ft_exc:
+            logger.error(f"[HEXTORQ SCHEDULER] Startup Food Tracker sync error: {ft_exc}", exc_info=True)
+
     # Daily loop
     while True:
         try:
@@ -265,6 +273,14 @@ async def run_daily_hextorq_scheduler() -> None:
             logger.info("[HEXTORQ SCHEDULER] Executing daily automated HexTorq backup sync...")
             res = await svc.sync_latest_backup(trigger_fresh=True, force=False)
             logger.info(f"[HEXTORQ SCHEDULER] Daily sync completed: {res.get('status')} (+{res.get('rows_inserted', 0)} inserted, ~{res.get('rows_updated', 0)} updated).")
+
+            try:
+                from services.food_tracker_sync import food_tracker_sync
+                if food_tracker_sync.is_configured():
+                    ft_res = await food_tracker_sync.sync_all()
+                    logger.info(f"[HEXTORQ SCHEDULER] Daily Food Tracker sync completed: {ft_res.get('status')} ({ft_res.get('total_synced', 0)} rows).")
+            except Exception as ft_exc:
+                logger.error(f"[HEXTORQ SCHEDULER] Daily Food Tracker sync failed: {ft_exc}", exc_info=True)
         except asyncio.CancelledError:
             logger.info("[HEXTORQ SCHEDULER] Daily backup scheduler stopped cleanly.")
             break

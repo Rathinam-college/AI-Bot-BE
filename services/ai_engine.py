@@ -447,8 +447,8 @@ Return STRICT JSON ONLY matching:
             "software_records", "sync_history", "sql_file_tracking", "backup_sync_log",
             "users", "user_sessions", "chat_sessions", "chat_messages",
             "cctv_biometrics", "cctv_cameras", "cctv_nvrs", "cctv_switches", "cctv_tickets",
-            "food_inventory", "food_items", "food_material_requests", "food_procurement",
-            "food_purchase_requests", "food_vendors",
+            "food_inventory", "food_items", "food_material_requests", "food_monthwise_summary",
+            "food_procurement", "food_purchase_requests", "food_vendors",
             "transport_fuel_entries", "transport_renewals", "transport_services", "transport_vehicles",
         }
         boilerplate_tables = {
@@ -744,7 +744,7 @@ Return STRICT JSON ONLY matching:
 
             # If software_records has 0 records, count domain tables
             if total_records == 0:
-                for dt in ["food_purchase_requests", "food_procurement", "cctv_cameras", "transport_vehicles"]:
+                for dt in ["food_monthwise_summary", "food_purchase_requests", "food_procurement", "cctv_cameras", "transport_vehicles"]:
                     if dt in tables:
                         try:
                             c.execute(f"SELECT COUNT(*) FROM {dt}")
@@ -934,6 +934,75 @@ Return STRICT JSON ONLY matching:
                     for idx, ti in enumerate(top_inv, 1):
                         sql_facts.append(f"  {idx}. **{ti['item_name']}**: `{ti['current_quantity']} {ti['unit']}` (Status: {ti['status']}, Item ID: `{ti['item_id']}`)")
 
+            item_terms = [
+                t for t in re.findall(r"\b[a-zA-Z]{3,}\b", combined_lower)
+                if t not in {
+                    "show", "list", "what", "where", "tell", "which", "how", "many", "total", "spent",
+                    "spend", "cost", "price", "food", "month", "monthly", "wise", "october", "november",
+                    "december", "september", "august", "july", "june", "january", "february",
+                    "march", "april", "may", "item", "items", "purchase", "purchased", "report",
+                    "for", "the", "and", "from", "with", "details", "summary", "last", "this", "tracker"
+                }
+            ]
+
+            has_mws_data = False
+            # Authoritative Food Tracker Month-wise Summary
+            if "food_monthwise_summary" in tables:
+                c.execute("SELECT COUNT(*) as cnt, SUM(amount) as total FROM food_monthwise_summary")
+                mws_tot = c.fetchone()
+                if mws_tot and mws_tot["cnt"]:
+                    has_mws_data = True
+                    sql_facts.append("\n### 📊 RATHINAM FOOD TRACKER — AUTHORITATIVE MONTH-WISE SUMMARY (`food_monthwise_summary`):")
+                    sql_facts.append(f"- Total Tracked Item-Month Rows: {mws_tot['cnt']:,} | Cumulative Amount: **₹{float(mws_tot['total'] or 0):,.2f}**")
+
+                    c.execute("""
+                        SELECT month_key, COUNT(DISTINCT item_name) as items, SUM(qty) as tot_qty, SUM(amount) as tot_amt
+                        FROM food_monthwise_summary
+                        WHERE amount > 0 OR qty > 0
+                        GROUP BY month_key ORDER BY month_key DESC LIMIT 12
+                    """)
+                    mws_months = c.fetchall()
+                    if mws_months:
+                        sql_facts.append("- **Exact Monthly Grand Totals (All Food Items from Food Tracker API):**")
+                        for mm in mws_months:
+                            sql_facts.append(
+                                f"  * **`{mm['month_key']}`:** Monthly Spend = **₹{float(mm['tot_amt'] or 0):,.2f}** "
+                                f"(Qty: `{float(mm['tot_qty'] or 0):,.2f}` across **{mm['items']}** active items)"
+                            )
+
+                    if item_terms:
+                        for iterm in item_terms[:3]:
+                            c.execute("""
+                                SELECT month_key, item_name, category_name, unit, qty, amount, avg_rate
+                                FROM food_monthwise_summary
+                                WHERE LOWER(item_name) LIKE ? OR LOWER(category_name) LIKE ?
+                                ORDER BY month_key DESC, amount DESC LIMIT 120
+                            """, (f"%{iterm}%", f"%{iterm}%"))
+                            mws_matches = c.fetchall()
+                            if mws_matches:
+                                sql_facts.append(f"\n#### 🌾 EXACT FOOD TRACKER MONTH-WISE BREAKDOWN FOR `'{iterm}'` (`food_monthwise_summary`):")
+                                by_month: Dict[str, List[Any]] = {}
+                                for row_m in mws_matches:
+                                    by_month.setdefault(row_m["month_key"], []).append(row_m)
+                                for mk in sorted(by_month.keys(), reverse=True):
+                                    mrows = by_month[mk]
+                                    mo_amt = sum(float(r["amount"] or 0) for r in mrows)
+                                    mo_qty = sum(float(r["qty"] or 0) for r in mrows)
+                                    if mo_amt == 0 and mo_qty == 0:
+                                        continue
+                                    sql_facts.append(
+                                        f"- **Month `{mk}` Combined `{iterm}` Grand Total: ₹{mo_amt:,.2f}** "
+                                        f"(Total Qty: `{mo_qty:,.2f}` across {len(mrows)} item rows):"
+                                    )
+                                    for mr in mrows:
+                                        if float(mr["amount"] or 0) == 0 and float(mr["qty"] or 0) == 0:
+                                            continue
+                                        cat_label = f" [{mr['category_name']}]" if mr["category_name"] else ""
+                                        sql_facts.append(
+                                            f"  * **{mr['item_name']}**{cat_label}: Qty = `{float(mr['qty'] or 0):,.2f} {mr['unit'] or ''}` | "
+                                            f"Avg Rate = ₹{float(mr['avg_rate'] or 0):,.2f} | Amount = **₹{float(mr['amount'] or 0):,.2f}**"
+                                        )
+
             # Food Procurement / Purchased Report
             if "food_procurement" in tables:
                 c.execute("SELECT COUNT(*) as cnt, SUM(total_price) as total FROM food_procurement")
@@ -955,17 +1024,6 @@ Return STRICT JSON ONLY matching:
                         for r in proc_mo_rows:
                             sql_facts.append(f"  * **`{r['mo']}`:** Net Monthly Spend = **₹{float(r['total'] or 0):,.2f}** across **{r['cnt']} Line Items**")
 
-                    # Dynamic item-by-month SQL aggregation for query keywords (e.g., 'rice', 'oil', 'dal')
-                    item_terms = [
-                        t for t in re.findall(r"\b[a-zA-Z]{3,}\b", combined_lower)
-                        if t not in {
-                            "show", "list", "what", "where", "tell", "which", "how", "many", "total", "spent",
-                            "spend", "cost", "price", "food", "month", "monthly", "october", "november",
-                            "december", "september", "august", "july", "june", "january", "february",
-                            "march", "april", "may", "item", "items", "purchase", "purchased", "report",
-                            "for", "the", "and", "from", "with", "details", "summary", "last", "this"
-                        }
-                    ]
                     if item_terms:
                         for iterm in item_terms[:3]:
                             c.execute("""
@@ -984,7 +1042,7 @@ Return STRICT JSON ONLY matching:
                                         f"- `{ar['mo']}` | **{ar['item_name']}**: Qty = `{float(ar['tot_qty'] or 0):,.2f} {ar['unit'] or ''}` | "
                                         f"Spend = **₹{float(ar['tot_spend'] or 0):,.2f}** ({ar['cnt']} purchases)"
                                     )
-                else:
+                elif not has_mws_data:
                     sql_facts.append(
                         "\n### ⚠️ ITEMIZED FOOD PROCUREMENT STATUS (`food_procurement`): **0 rows** currently stored.\n"
                         "- Itemized purchase line-items (per-item quantities, unit prices, and per-item monthly spend such as Rice in October/November) "

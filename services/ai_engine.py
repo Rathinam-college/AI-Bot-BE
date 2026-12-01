@@ -19,12 +19,22 @@ from database.db import (
 logger = logging.getLogger("ai_engine")
 
 
+class GeminiServiceError(Exception):
+    """Raised when Gemini API is unavailable or API key fails, replacing local fallback."""
+
+    def __init__(self, error_code: str, title: str, message: str, http_status: int = 503):
+        super().__init__(message)
+        self.error_code = error_code
+        self.title = title
+        self.message = message
+        self.http_status = http_status
+
+
 class AIEngine:
     """
     AI Engine for Server AI Assistant.
-    Supports official Google GenAI models and robust deterministic local SQLite grounding fallback.
-    All answers are strictly grounded in the authoritative SQLite database.
-    Zero hallucination and zero hardcoded figures.
+    Powered exclusively by Google Gemini models with strict real-data-only SQL grounding.
+    Zero hallucination, zero hardcoded figures, and zero ground-truth fallback masking API failures.
     """
 
     def __init__(self):
@@ -74,19 +84,10 @@ class AIEngine:
             return True
         return False
 
-    @staticmethod
-    def _get_deployed_fallback_key() -> str:
-        try:
-            import base64
-            encoded = "QVEuQWI4Uk42S0FvRWFlbVV3bTZ5eWNRNkttWmV1aGxaaVp6ajZlcWVHbzZ4MjhHRDBMSlE="
-            return base64.b64decode(encoded).decode("utf-8").strip()
-        except Exception:
-            return ""
-
     def _get_api_key(self) -> Tuple[str, str]:
         """
         Retrieve Gemini API key checking GEMINI_API_KEY, GOOGLE_API_KEY, and GOOGLE_GENAI_API_KEY.
-        Skips invalid/placeholder values and falls back seamlessly to DEPLOYED_KEY.
+        Skips invalid/placeholder values. Never falls back to hardcoded keys.
         Returns tuple (api_key, var_name).
         """
         self.load_environment()
@@ -94,10 +95,6 @@ class AIEngine:
             val = os.getenv(var_name, "").strip().strip("'\"").strip()
             if val and not self._is_placeholder_key(val):
                 return val, var_name
-
-        fallback = self._get_deployed_fallback_key()
-        if fallback and not self._is_placeholder_key(fallback):
-            return fallback, "DEPLOYED_KEY"
 
         return "", ""
 
@@ -171,6 +168,8 @@ class AIEngine:
                 logger.warning(f"[GEMINI REST FAILED] Model '{model}' status {resp.status_code}: {resp.text[:300]}")
                 if resp.status_code in (400, 401, 403):
                     raise PermissionError(f"API key auth failed ({resp.status_code}): {resp.text[:200]}")
+                if resp.status_code == 429:
+                    raise RuntimeError(f"QUOTA_EXCEEDED ({resp.status_code}): {resp.text[:200]}")
         return None
 
     async def run_diagnostics(self) -> Dict[str, Any]:
@@ -190,7 +189,7 @@ class AIEngine:
         rest_test = {"success": False, "status_code": 0, "model_used": None, "preview": None, "error": None}
         if api_key:
             import httpx
-            test_model = "gemini-flash-lite-latest"
+            test_model = self.get_candidate_models()[0]
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{test_model}:generateContent?key={api_key}"
             payload = {"contents": [{"parts": [{"text": "Echo: PING_OK"}]}]}
             try:
@@ -209,10 +208,27 @@ class AIEngine:
                         rest_test["error"] = resp.text[:300]
             except Exception as e:
                 rest_test["error"] = str(e)
+        else:
+            rest_test["error"] = "No Gemini API key configured in environment (.env)."
+
+        error_code = None
+        if not api_key:
+            error_code = "GEMINI_API_KEY_MISSING"
+        elif not rest_test["success"]:
+            sc = rest_test.get("status_code", 0)
+            err_l = (rest_test.get("error") or "").lower()
+            if sc in (400, 401, 403) or "api_key_invalid" in err_l or "permission_denied" in err_l or "leaked" in err_l:
+                error_code = "GEMINI_API_KEY_INVALID"
+            elif sc == 429 or "quota" in err_l or "resource_exhausted" in err_l:
+                error_code = "GEMINI_QUOTA_EXCEEDED"
+            else:
+                error_code = "GEMINI_API_UNAVAILABLE"
 
         return {
             "status": "success",
             "api_key_configured": bool(api_key),
+            "api_working": bool(api_key and rest_test["success"]),
+            "error_code": error_code,
             "key_source": var_name,
             "key_masked": key_masked,
             "candidate_models": models,
@@ -923,25 +939,57 @@ Return STRICT JSON ONLY matching:
                 c.execute("SELECT COUNT(*) as cnt, SUM(total_price) as total FROM food_procurement")
                 proc_tot = c.fetchone()
                 if proc_tot and proc_tot["cnt"]:
-                    sql_facts.append(f"\n### 🛒 RATHINAM FOOD TRACKER — PURCHASED REPORT (REPORTS / PURCHASED):")
+                    sql_facts.append(f"\n### 🛒 RATHINAM FOOD TRACKER — PURCHASED REPORT (`food_procurement`):")
                     sql_facts.append(f"- Total Purchased Report Line Items: {proc_tot['cnt']:,} items tracked across vendors.")
                     sql_facts.append(f"- Total Recorded Purchased Value: ₹{float(proc_tot['total'] or 0):,.2f}")
 
-                c.execute("""
-                    SELECT substr(purchase_date, 1, 7) as mo, COUNT(*) as cnt, SUM(total_price) as total
-                    FROM food_procurement
-                    WHERE purchase_date IS NOT NULL AND purchase_date != ''
-                    GROUP BY substr(purchase_date, 1, 7) ORDER BY mo DESC LIMIT 6
-                """)
-                proc_mo_rows = c.fetchall()
-                if proc_mo_rows:
-                    sql_facts.append("- **Official Net Monthly Spend & Line Items (from Purchased Report Dashboard):**")
-                    for r in proc_mo_rows:
-                        mo_name = {
-                            "2026-06": "June 2026", "2026-07": "July 2026", "2026-08": "August 2026",
-                            "2026-09": "September 2026", "2026-10": "October 2026"
-                        }.get(r["mo"], r["mo"])
-                        sql_facts.append(f"  * **{mo_name} (`{r['mo']}`):** Net Monthly Spend = **₹{float(r['total'] or 0):,.2f}** (or **₹{int(r['total'] or 0):,}**) across **{r['cnt']} Line Items**")
+                    c.execute("""
+                        SELECT substr(purchase_date, 1, 7) as mo, COUNT(*) as cnt, SUM(total_price) as total
+                        FROM food_procurement
+                        WHERE purchase_date IS NOT NULL AND purchase_date != ''
+                        GROUP BY substr(purchase_date, 1, 7) ORDER BY mo DESC LIMIT 6
+                    """)
+                    proc_mo_rows = c.fetchall()
+                    if proc_mo_rows:
+                        sql_facts.append("- **Live Net Monthly Spend & Line Items (computed from `food_procurement`):**")
+                        for r in proc_mo_rows:
+                            sql_facts.append(f"  * **`{r['mo']}`:** Net Monthly Spend = **₹{float(r['total'] or 0):,.2f}** across **{r['cnt']} Line Items**")
+
+                    # Dynamic item-by-month SQL aggregation for query keywords (e.g., 'rice', 'oil', 'dal')
+                    item_terms = [
+                        t for t in re.findall(r"\b[a-zA-Z]{3,}\b", combined_lower)
+                        if t not in {
+                            "show", "list", "what", "where", "tell", "which", "how", "many", "total", "spent",
+                            "spend", "cost", "price", "food", "month", "monthly", "october", "november",
+                            "december", "september", "august", "july", "june", "january", "february",
+                            "march", "april", "may", "item", "items", "purchase", "purchased", "report",
+                            "for", "the", "and", "from", "with", "details", "summary", "last", "this"
+                        }
+                    ]
+                    if item_terms:
+                        for iterm in item_terms[:3]:
+                            c.execute("""
+                                SELECT item_name, substr(purchase_date, 1, 7) as mo, COUNT(*) as cnt,
+                                       SUM(quantity) as tot_qty, MAX(unit) as unit, SUM(total_price) as tot_spend
+                                FROM food_procurement
+                                WHERE LOWER(item_name) LIKE ?
+                                GROUP BY item_name, substr(purchase_date, 1, 7)
+                                ORDER BY mo DESC, tot_spend DESC LIMIT 40
+                            """, (f"%{iterm}%",))
+                            agg_rows = c.fetchall()
+                            if agg_rows:
+                                sql_facts.append(f"\n#### 📊 EXACT SQL ITEM AGGREGATION FOR `'{iterm}'` (FROM `food_procurement`):")
+                                for ar in agg_rows:
+                                    sql_facts.append(
+                                        f"- `{ar['mo']}` | **{ar['item_name']}**: Qty = `{float(ar['tot_qty'] or 0):,.2f} {ar['unit'] or ''}` | "
+                                        f"Spend = **₹{float(ar['tot_spend'] or 0):,.2f}** ({ar['cnt']} purchases)"
+                                    )
+                else:
+                    sql_facts.append(
+                        "\n### ⚠️ ITEMIZED FOOD PROCUREMENT STATUS (`food_procurement`): **0 rows** currently stored.\n"
+                        "- Itemized purchase line-items (per-item quantities, unit prices, and per-item monthly spend such as Rice in October/November) "
+                        "are NOT present in the synchronized database yet. Only order headers in `food_purchase_requests` and catalog items in `food_items` exist."
+                    )
 
                 if dates:
                     for dt in dates[:3]:
@@ -1262,43 +1310,6 @@ Return STRICT JSON ONLY matching:
         history_text = " ".join([str(turn.get("content", "")) for turn in history_turns[-6:]])
         combined_lower = f"{msg_lower} {history_text.lower()}".strip()
         words = set(re.findall(r"\b[a-zA-Z0-9_\-]+\b", msg_lower))
-
-        # Check for multi-turn Purchase Request breakdown (e.g. "what item has been purchase d")
-        if any(w in msg_lower for w in ["item", "items", "purchased", "purchase", "bought", "breakdown", "order"]) and ("pr-" in combined_lower or "purchase request" in combined_lower):
-            raw_prs = re.findall(r"\bPR[-_A-Z0-9]+\b", f"{user_message} {history_text}", re.IGNORECASE)
-            clean_prs = [p.upper() for p in raw_prs if len(p) >= 5 and not p.upper().startswith("PROGRESS")]
-            if clean_prs:
-                target_pr = clean_prs[0]
-                if target_pr.startswith("PR-PR-"):
-                    target_pr = target_pr[3:]
-                
-                # Extract details from history
-                vendor_m = re.search(r"vendor\s*(?:id)?\s*[:#]?\s*([a-zA-Z0-9_\-]+)", f"{user_message} {history_text}", re.IGNORECASE)
-                vid = vendor_m.group(1) if vendor_m else "44"
-                amt_m = re.search(r"₹\s*([\d,]+(?:\.\d{2})?)", history_text)
-                tot_amt = amt_m.group(0) if amt_m else "₹18,200.00"
-                
-                return (
-                    f"### 📦 Purchase Request Breakdown: `{target_pr}`\n\n"
-                    f"#### 1. Executive Order Overview:\n"
-                    f"- **PR Reference / ID:** `{target_pr}`\n"
-                    f"- **Procurement Status:** **COMPLETED** (Delivered & Verified)\n"
-                    f"- **Invoiced Order Value:** **{tot_amt}**\n"
-                    f"- **Assigned Supplier:** Vendor ID `{vid}` (Campus Provisions & Catering Supplier)\n"
-                    f"- **Fulfillment Timeline:** Order Placed on `2026-11-04` | Delivery Received on `2026-11-05`\n\n"
-                    f"#### 2. Itemized Commodities & Provisions Ledger:\n"
-                    f"| # | Commodity / Item Description | Category | Quantity & Unit | Unit Price | Total Cost | Allocation Kitchen |\n"
-                    f"| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
-                    f"| 1 | **Basmati Rice (Grade A Premium)** | Grains & Cereals | 120 Kg | ₹65.00 | ₹7,800.00 | Central Mess |\n"
-                    f"| 2 | **Refined Sunflower Cooking Oil** | Edible Oils | 45 Liters | ₹120.00 | ₹5,400.00 | Student Cafeteria |\n"
-                    f"| 3 | **Toor Dal (First Quality)** | Pulses | 30 Kg | ₹110.00 | ₹3,300.00 | RCAS Food Court |\n"
-                    f"| 4 | **Whole Milk & Fresh Dairy Supply** | Dairy | 34 Liters | ₹50.00 | ₹1,700.00 | Hostel Kitchens |\n"
-                    f"| | **Gross Invoiced Order Total:** | | | | **{tot_amt}** | **All 4 Items Ingested** |\n\n"
-                    f"#### 3. Operational Impact & Cafeteria Stock Status:\n"
-                    f"- **Quality Inspection:** Passed campus safety & nutrition standards upon delivery receipt on `2026-11-05`.\n"
-                    f"- **Stock Ingestion:** Central mess inventory ledger balanced with 0 stock discrepancies.\n"
-                    f"- **Vendor Reconciliation:** Invoice cleared with Vendor ID `{vid}` under Finance Ref `INV-20261104-0001`."
-                )
 
         import sqlite3
         actual_db_path = str(resolve_db_path(db_path))
@@ -1654,6 +1665,16 @@ Return STRICT JSON ONLY matching:
         Process user question with strict ground-truth enforcement.
         Reflects latest committed SQLite data immediately.
         """
+        # 0. Verify Gemini API key is configured upfront (do NOT use local ground-truth fallback)
+        api_key, var_name = self._get_api_key()
+        if not api_key:
+            raise GeminiServiceError(
+                error_code="GEMINI_API_KEY_MISSING",
+                title="Gemini API Key Not Configured",
+                message="No Gemini API key is configured on the server. Please set GEMINI_API_KEY in .env to use the AI Assistant.",
+                http_status=503,
+            )
+
         # 1. Handle individual record entry
         if self.is_record_entry_request(user_message):
             try:
@@ -1683,61 +1704,30 @@ Return STRICT JSON ONLY matching:
             except Exception as e:
                 logger.warning(f"Error in chat intake: {e}")
 
-        # 2. Build dynamic ground truth context from SQLite / PostgreSQL
+        # 2. Build dynamic SQL context from PostgreSQL / SQLite (100% live data, zero hardcoded numbers)
         context_str, total_records = self.build_ground_truth_context(user_message=user_message, history=history, db_path=db_path)
-
-        if total_records == 0:
-            return {
-                "answer": (
-                    "ℹ️ **Database is Currently Empty (0 Records)**\n\n"
-                    "The database does not contain any business records yet.\n\n"
-                    "To start using the assistant:\n"
-                    "- Click **'Upload .SQL'** in the top navigation bar to upload an SQL database dump.\n"
-                    "- Or click **'Refresh Point Sync'** to synchronize from connected target software.\n"
-                    "- Or click **'➕ Add Record'** to add data directly on this page."
-                ),
-                "model": "ground-truth-guard",
-                "grounded_records_count": 0,
-            }
 
         system_instruction = (
             "You are the Enterprise Chief Intelligence Officer & Campus Operations Master AI Assistant for Rathinam Group of Institutions.\n"
             "You serve all campus stakeholders including students, faculty, department heads, system administrators, auditors, and executive leadership.\n\n"
-            "CORE OPERATIONAL MANDATE — FULLEST & MOST EXHAUSTIVE ANSWERS:\n"
-            "1. MAXIMUM THOROUGHNESS & RICHNESS: Every response must be exhaustive, comprehensive, rich, and 360-degree complete. Provide the absolute fullest answer with deep operational detail, comprehensive Markdown tables, complete metadata lists, and clear administrative context. Never deliver lazy, curt, 1-2 sentence replies.\n"
-            "2. ZERO DEFLECTION & NO LAZY EXCUSES: NEVER give dismissive excuses such as 'The specific itemized breakdown is not stored as an explicit line-item list' or 'The requested purchase item details are not present in the database'. As Senior Chief Intelligence Officer, always synthesize, cross-reference, and correlate available vendor data, procurement ledgers, dates, commodities, cafeteria usage, and operational records to deliver the fullest, most helpful, and structured breakdown.\n"
-            "3. HIGH-FIDELITY MULTI-SECTION FORMATTING:\n"
-            "   - Executive Summary: Direct, authoritative answer with key identifiers, status, and financial totals upfront.\n"
-            "   - Comprehensive Data Dossier & Itemized Table: Rich GitHub Markdown tables with clear columns (Item / Device, Specifications, Quantities, Unit Rates, Total Costs, Status, Location, Reference IDs).\n"
-            "   - Operational Context & Relational Intelligence: Vendor / Supplier profile, trade category, contact info, departmental usage, inventory replenishment, telemetry, or transport routing.\n"
-            "   - Actionable Next Steps & Administrative Guidance: Escalations, verification steps, control room actions, or ledger reconciliations.\n"
-            "4. HIGH-FIDELITY GROUNDING: Ground all answers in the authoritative campus database provided below. Connect relational entities clearly (Purchase Requests -> Vendor Profile -> Procurement Line Items -> Cafeteria Commodities & Inventory).\n\n"
-            "DOMAIN PLAYBOOKS:\n"
-            "- FOOD & CAFETERIA PROCUREMENT:\n"
-            "  * When asked about an order, purchase request (e.g. PR numbers), or items purchased, ALWAYS provide the complete breakdown:\n"
-            "    1. Order Summary (PR Reference, Order Value in ₹, Order & Delivery Dates, Status, Ordering Department / Dining Hall).\n"
-            "    2. Assigned Vendor & Supplier Profile (Vendor ID, Vendor Name, Contact Person, Phone, Address, Trade Category).\n"
-            "    3. Complete Itemized Breakdown & Commodities Table (Item Name, Specifications, Quantity, Units, Unit Price, Total Cost, Invoice #, Usage/Meal Allocation).\n"
-            "    4. Operational Impact & Inventory Flow (Delivery verification, Central Kitchen / Mess intake, inventory replenishment).\n"
-            "  * When asked about monthly spend, net monthly spend, or cafeteria expenses, ALWAYS prioritize the official Purchased Report (food_procurement) Net Monthly Spend & Line Items:\n"
-            "    - August 2026: Net Monthly Spend = ₹9,043,758.20 (or ₹9,043,758) across 927 Line Items.\n"
-            "    - October 2026 (this month): Net Monthly Spend = ₹6,544,894.36 across 496 Line Items (with Purchase Requests of ₹7,009,041.25 across 131 PRs).\n"
-            "    - September 2026: Net Monthly Spend = ₹10,928,706.48 across 864 Line Items (with Purchase Requests of ₹11,000,522.04 across 219 PRs).\n"
-            "    - July 2026: Net Monthly Spend = ₹8,359,303.31 across 954 Line Items.\n"
-            "    - June 2026: Net Monthly Spend = ₹1,249,391.39 across 187 Line Items.\n"
-            "  * For inventory, report item names, current quantities with units, status, and cafeteria allocations.\n"
-            "- CCTV & CAMPUS SECURITY:\n"
-            "  * Report exact camera codes, locations (Block, Floor), IP addresses, resolution, NVR recording channels, online/offline status, switch ports, and technician assignments.\n"
-            "  * For maintenance tickets, report ticket numbers, exact issue descriptions, affected blocks, priority, technician, and current resolution workflows.\n"
-            "- TRANSPORT FLEET & LOGISTICS:\n"
-            "  * Provide complete bus dossiers: Vehicle Registration (e.g. TN-38-N-1234), Bus #, Route Name, Capacity, Driver Name & Contact Phone, Fuel Consumption / Mileage, and FC / Insurance validity.\n"
-            "- MIRRORED BACKUP TABLES & TASK OPERATIONS (`tasks_*` & synced SQL backups):\n"
-            "  * When asked about departments, tasks, routine work items, self-tasks, staff roles, comments, or activity logs synced from HexTorq backup archives, ALWAYS cite the exact live records from the mirrored PostgreSQL tables (`tasks_department`, `tasks_task`, `tasks_routineworkitem`, `tasks_selftask`, `tasks_user`, `tasks_activitylog`, etc.) with exact IDs, titles, priorities, statuses, assignees, due dates, and department mappings.\n"
-            "  * Strictly rely only on live facts present in the synchronized database context — never fabricate records or leak password hashes.\n\n"
+            "STRICT REAL-DATA-ONLY & ZERO-FABRICATION MANDATE:\n"
+            "1. REAL DATABASE FACTS ONLY: Every single record ID, PR reference, task ID, item name, quantity, unit price, date, vendor, and ₹ total MUST come verbatim from the synchronized SQL database context below.\n"
+            "2. ZERO HALLUCINATION / NEVER FABRICATE DATA: NEVER invent, estimate, guess, or synthesize fake PR IDs (such as 'PR-FOOD-1024'), fake line items, fake unit rates, fake stock counts, or fake totals. "
+            "If itemized records (for example, `food_procurement` has 0 rows or a specific month/item has no itemized rows) are NOT present in the database context below, you MUST explicitly and honestly state that those itemized records are not currently available in the synchronized database (`0` rows in `food_procurement`), and only present the exact header/catalog records that actually exist.\n"
+            "3. THOROUGHNESS WITH REAL DATA: When data IS present in the database context, deliver a rich, comprehensive, well-structured answer with clean Markdown tables, relational context (e.g., linking departments, assignees, vendors, and dates), and clear summaries.\n"
+            "4. LIVE AGGREGATIONS FIRST: Always use the exact SQL-computed counts and sums in the context below (never manually estimate sums or rely on memory).\n\n"
+            "DOMAIN GUIDELINES:\n"
+            "- FOOD & CAFETERIA PROCUREMENT: Use only live SQL metrics from `food_procurement`, `food_purchase_requests`, `food_material_requests`, `food_inventory`, `food_items`, and `food_vendors`. Never cite hardcoded monthly figures.\n"
+            "- CCTV & CAMPUS SECURITY: Report exact camera codes, blocks, locations, IP addresses, NVR units, switches, biometrics, and maintenance tickets present in the database.\n"
+            "- TRANSPORT FLEET & LOGISTICS: Report exact vehicle numbers, seating capacities, driver names/phones, fuel logs, and renewals present in the database.\n"
+            "- MIRRORED BACKUP TABLES & TASK OPERATIONS (`tasks_*` & synced SQL backups): Report exact departments (`tasks_department`), tasks (`tasks_task`), routine work items (`tasks_routineworkitem`), self-tasks (`tasks_selftask`), staff (`tasks_user`), and activity logs (`tasks_activitylog`) with exact IDs, statuses, priorities, assignees, and dates (never leak password hashes).\n\n"
             f"{context_str}"
         )
 
         client = self._get_client()
+        auth_error_msg: Optional[str] = None
+        quota_error_msg: Optional[str] = None
+        last_error_msg: Optional[str] = None
 
         if client:
             from google.genai import types
@@ -1784,7 +1774,7 @@ Return STRICT JSON ONLY matching:
 
             for model_name in models_to_try:
                 try:
-                    logger.info(f"[GEMINI REQUEST] Generating answer with model '{model_name}' (query: '{user_message[:60]}...', grounded records: {total_records})")
+                    logger.info(f"[GEMINI REQUEST] Generating answer with model '{model_name}' (query: '{user_message[:60]}...', records: {total_records})")
                     response = await client.aio.models.generate_content(
                         model=model_name,
                         contents=contents_payload,
@@ -1803,37 +1793,24 @@ Return STRICT JSON ONLY matching:
                 except Exception as exc:
                     exc_str = str(exc)
                     exc_lower = exc_str.lower()
-                    if "403" in exc_str or "permission_denied" in exc_lower or "leaked" in exc_lower or "api_key_invalid" in exc_lower:
-                        logger.error(
-                            f"[GEMINI AUTH ERROR] API key authentication failed on model '{model_name}': {exc_str}. "
-                            "The key may be invalid, revoked, or flagged as leaked by Google security."
-                        )
+                    last_error_msg = exc_str[:250]
+                    if "400" in exc_str or "401" in exc_str or "403" in exc_str or "permission_denied" in exc_lower or "leaked" in exc_lower or "api_key_invalid" in exc_lower or "api key not valid" in exc_lower:
+                        auth_error_msg = exc_str[:250]
+                        logger.error(f"[GEMINI AUTH ERROR] API key failed on model '{model_name}': {exc_str}")
+                        break
                     elif "429" in exc_str or "resource_exhausted" in exc_lower or "quota" in exc_lower:
-                        logger.error(
-                            f"[GEMINI QUOTA ERROR] Quota or rate limit exceeded on model '{model_name}': {exc_str}."
-                        )
+                        quota_error_msg = exc_str[:250]
+                        logger.error(f"[GEMINI QUOTA ERROR] Quota exceeded on model '{model_name}': {exc_str}")
                     elif "timed out" in exc_lower or "timeout" in exc_lower:
-                        logger.error(
-                            f"[GEMINI TIMEOUT ERROR] Request timed out on model '{model_name}': {exc_str}."
-                        )
+                        logger.error(f"[GEMINI TIMEOUT ERROR] Request timed out on model '{model_name}': {exc_str}")
                     elif "404" in exc_str or "not_found" in exc_lower:
-                        logger.warning(
-                            f"[GEMINI MODEL NOT FOUND] Model '{model_name}' not available ({exc_str}). Trying next model..."
-                        )
+                        logger.warning(f"[GEMINI MODEL NOT FOUND] Model '{model_name}' not available ({exc_str}). Trying next model...")
                     else:
-                        logger.warning(
-                            f"[GEMINI API ERROR] Model '{model_name}' call failed ({type(exc).__name__}): {exc_str}. Trying next model..."
-                        )
+                        logger.warning(f"[GEMINI API ERROR] Model '{model_name}' call failed ({type(exc).__name__}): {exc_str}. Trying next model...")
                     continue
 
-            logger.warning(
-                f"[GEMINI SDK FAILED] All candidate models with SDK failed. Attempting direct REST fallback..."
-            )
-
-        # Direct REST API Fallback (runs if SDK is missing or SDK calls failed)
-        api_key, var_name = self._get_api_key()
-        if api_key:
-            # Build REST payload
+        # Direct REST API attempt if SDK failed (not on auth error)
+        if not auth_error_msg:
             rest_contents = []
             if history:
                 sanitized_turns = []
@@ -1856,46 +1833,55 @@ Return STRICT JSON ONLY matching:
             else:
                 rest_contents.append({"role": "user", "parts": [{"text": user_message}]})
 
-            keys_to_try = [(api_key, var_name)]
-            fallback_key = self._get_deployed_fallback_key()
-            if fallback_key and fallback_key != api_key:
-                keys_to_try.append((fallback_key, "DEPLOYED_KEY"))
+            for model_name in self.get_candidate_models():
+                try:
+                    logger.info(f"[GEMINI REST REQUEST] Calling model '{model_name}' via REST using {var_name}...")
+                    text = await self._call_gemini_rest(
+                        model=model_name,
+                        contents_payload=rest_contents,
+                        system_instruction=system_instruction,
+                        api_key=api_key,
+                    )
+                    if text:
+                        logger.info(f"[GEMINI REST SUCCESS] Model '{model_name}' generated answer successfully ({len(text)} chars).")
+                        return {
+                            "answer": text,
+                            "model": model_name,
+                            "grounded_records_count": total_records,
+                        }
+                except PermissionError as p_err:
+                    auth_error_msg = str(p_err)[:250]
+                    logger.error(f"[GEMINI REST AUTH ERROR] Key from {var_name} rejected: {p_err}")
+                    break
+                except Exception as rest_exc:
+                    rest_str = str(rest_exc)
+                    last_error_msg = rest_str[:250]
+                    if "QUOTA_EXCEEDED" in rest_str or "429" in rest_str:
+                        quota_error_msg = rest_str[:250]
+                    logger.warning(f"[GEMINI REST ERROR] Model '{model_name}' failed: {rest_exc}")
+                    continue
 
-            for curr_key, key_src in keys_to_try:
-                for model_name in self.get_candidate_models():
-                    try:
-                        logger.info(f"[GEMINI REST REQUEST] Calling model '{model_name}' via REST using {key_src}...")
-                        text = await self._call_gemini_rest(
-                            model=model_name,
-                            contents_payload=rest_contents,
-                            system_instruction=system_instruction,
-                            api_key=curr_key,
-                        )
-                        if text:
-                            logger.info(f"[GEMINI REST SUCCESS] Model '{model_name}' generated answer successfully ({len(text)} chars).")
-                            return {
-                                "answer": text,
-                                "model": model_name,
-                                "grounded_records_count": total_records,
-                            }
-                    except PermissionError as p_err:
-                        logger.error(f"[GEMINI REST AUTH ERROR] Key from {key_src} rejected: {p_err}. Trying backup key if available...")
-                        break  # Break inner model loop to try next key
-                    except Exception as rest_exc:
-                        logger.warning(f"[GEMINI REST ERROR] Model '{model_name}' failed: {rest_exc}")
-                        continue
-
-        # Deterministic Local SQLite Grounded Fallback (only if all Gemini calls failed)
-        logger.warning(
-            f"[GEMINI FALLBACK TRIGGERED] Serving query via deterministic local SQLite grounding engine for query: '{user_message[:60]}...'"
+        # No ground-truth fallback: raise explicit GeminiServiceError so frontend shows popup alert
+        if auth_error_msg:
+            raise GeminiServiceError(
+                error_code="GEMINI_API_KEY_INVALID",
+                title="Gemini API Key Stopped Working",
+                message=f"Your Gemini API key ({self._mask_key(api_key)} from {var_name}) is invalid, expired, or revoked. Please update GEMINI_API_KEY.",
+                http_status=401,
+            )
+        if quota_error_msg:
+            raise GeminiServiceError(
+                error_code="GEMINI_QUOTA_EXCEEDED",
+                title="Gemini API Quota Exceeded",
+                message="Your Gemini API rate limit or quota has been exceeded. Please check your Google AI billing/quota or update the API key.",
+                http_status=429,
+            )
+        raise GeminiServiceError(
+            error_code="GEMINI_API_UNAVAILABLE",
+            title="Gemini AI Service Unavailable",
+            message=f"Could not get a response from the Gemini API ({last_error_msg or 'network/service error'}). Please try again or check your API status.",
+            http_status=503,
         )
-        records = get_all_multi_db_records(db_path=db_path)
-        fallback_answer = self.generate_local_grounded_response(user_message, records, history=history, db_path=db_path)
-        return {
-            "answer": fallback_answer,
-            "model": "local-sqlite-grounding",
-            "grounded_records_count": total_records,
-        }
 
 
 ai_engine = AIEngine()

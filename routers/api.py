@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, File, Header, HTTPException, Query, UploadFile, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from database.db import (
@@ -29,7 +30,7 @@ from database.db import (
     list_users,
     update_user,
 )
-from services.ai_engine import ai_engine
+from services.ai_engine import GeminiServiceError, ai_engine
 from services.sync_engine import sync_engine
 
 logger = logging.getLogger("api_router")
@@ -585,26 +586,10 @@ class HexTorqConfigRequest(BaseModel):
     sync_now: bool = Field(default=True)
 
 
-@api_router.post("/sync/hextorq-config")
-async def configure_hextorq_sync(req: HexTorqConfigRequest, authorization: Optional[str] = Header(None)):
-    """
-    Admin-only endpoint to configure HexTorq Cloud Console credentials on the server's
-    .env file and optionally run an immediate backup ZIP sync.
-    """
-    user = await get_current_user_optional(authorization)
-    if not user or user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Forbidden: Admin privileges required.")
-
+def _update_server_env(updates: Dict[str, str]) -> None:
+    """Persist updated key=value settings to AI-Bot-BE/.env and os.environ."""
     env_path = Path(__file__).resolve().parent.parent / ".env"
     existing_lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
-    updates = {
-        "HEXTORQ_API_URL": req.api_url.strip(),
-        "HEXTORQ_EMAIL": req.email.strip(),
-        "HEXTORQ_PASSWORD": req.password.strip(),
-        "HEXTORQ_DAILY_SYNC_HOUR": str(req.daily_sync_hour),
-        "HEXTORQ_DAILY_SYNC_MINUTE": str(req.daily_sync_minute),
-        "HEXTORQ_AUTO_SYNC_ON_STARTUP": "true",
-    }
 
     new_lines = []
     seen_keys = set()
@@ -625,6 +610,51 @@ async def configure_hextorq_sync(req: HexTorqConfigRequest, authorization: Optio
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     for k, v in updates.items():
         os.environ[k] = v
+
+
+class GeminiKeyConfigRequest(BaseModel):
+    api_key: str = Field(..., min_length=15)
+    model: Optional[str] = Field(default=None)
+
+
+@api_router.post("/config/gemini-key")
+async def configure_gemini_api_key(req: GeminiKeyConfigRequest, authorization: Optional[str] = Header(None)):
+    """Admin-only endpoint to update GEMINI_API_KEY in .env and verify live connectivity."""
+    user = await get_current_user_optional(authorization)
+    if not user or user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden: Admin privileges required.")
+
+    updates = {"GEMINI_API_KEY": req.api_key.strip()}
+    if req.model and req.model.strip():
+        updates["GEMINI_MODEL"] = req.model.strip()
+
+    _update_server_env(updates)
+    diag = await ai_engine.run_diagnostics()
+    return {
+        "status": "success" if diag.get("api_working") else "warning",
+        "diagnostics": diag,
+    }
+
+
+@api_router.post("/sync/hextorq-config")
+async def configure_hextorq_sync(req: HexTorqConfigRequest, authorization: Optional[str] = Header(None)):
+    """
+    Admin-only endpoint to configure HexTorq Cloud Console credentials on the server's
+    .env file and optionally run an immediate backup ZIP sync.
+    """
+    user = await get_current_user_optional(authorization)
+    if not user or user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden: Admin privileges required.")
+
+    updates = {
+        "HEXTORQ_API_URL": req.api_url.strip(),
+        "HEXTORQ_EMAIL": req.email.strip(),
+        "HEXTORQ_PASSWORD": req.password.strip(),
+        "HEXTORQ_DAILY_SYNC_HOUR": str(req.daily_sync_hour),
+        "HEXTORQ_DAILY_SYNC_MINUTE": str(req.daily_sync_minute),
+        "HEXTORQ_AUTO_SYNC_ON_STARTUP": "true",
+    }
+    _update_server_env(updates)
 
     sync_res = None
     if req.sync_now:
@@ -707,6 +737,17 @@ async def process_chat_message(req: ChatRequest, authorization: Optional[str] = 
             model=result["model"],
             grounded_records_count=result["grounded_records_count"],
             session_id=session_id,
+        )
+    except GeminiServiceError as g_err:
+        logger.error(f"Gemini AI error [{g_err.error_code}]: {g_err.message}")
+        return JSONResponse(
+            status_code=g_err.http_status,
+            content={
+                "detail": g_err.message,
+                "error_code": g_err.error_code,
+                "title": g_err.title,
+                "api_error": True,
+            },
         )
     except Exception as exc:
         logger.error(f"Error processing chat message: {exc}", exc_info=True)

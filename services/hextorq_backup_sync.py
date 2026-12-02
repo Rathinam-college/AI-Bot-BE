@@ -42,12 +42,15 @@ class HexTorqBackupSyncService:
             if p.is_file():
                 load_dotenv(dotenv_path=p, override=False)
 
-    def _get_config(self) -> Dict[str, str]:
+    def _get_config(self) -> Dict[str, Any]:
         self._load_env()
+        raw_dbs = os.getenv("HEXTORQ_TARGET_DATABASES", "rgu_cctv,rgu_food_db,rgu_transport_db")
+        target_dbs = [d.strip() for d in raw_dbs.split(",") if d.strip()]
         return {
             "api_url": os.getenv("HEXTORQ_API_URL", "https://git-pipeline.metatronhost.in/cloud-console/api").rstrip("/"),
             "email": os.getenv("HEXTORQ_EMAIL", "").strip(),
             "password": os.getenv("HEXTORQ_PASSWORD", "").strip(),
+            "target_databases": target_dbs,
         }
 
     def is_configured(self) -> bool:
@@ -71,16 +74,19 @@ class HexTorqBackupSyncService:
         client: httpx.AsyncClient,
         api_url: str,
         headers: Dict[str, str],
+        target_databases: Optional[List[str]] = None,
         timeout_seconds: int = 120,
     ) -> Optional[Dict[str, Any]]:
-        """Trigger a fresh backup across all enabled databases and poll until completion."""
+        """Trigger a fresh backup across target approved databases (CCTV, Food, Transport) and poll until completion."""
         opt_resp = await client.get(f"{api_url}/database-backups/options", headers=headers)
         opt_resp.raise_for_status()
         opt_data = opt_resp.json()
+        allowed = {d.strip().lower() for d in (target_databases or []) if d.strip()}
         dbs = [
             {"accessId": d["accessId"], "databaseName": d["databaseName"]}
             for d in opt_data.get("databases", [])
             if d.get("backupEnabled")
+            and (not allowed or str(d.get("databaseName", "")).strip().lower() in allowed)
         ]
         if not dbs:
             logger.warning("[HEXTORQ] No backupEnabled databases found in options.")
@@ -163,7 +169,12 @@ class HexTorqBackupSyncService:
                         None,
                     )
                     if force or not todays_ok:
-                        target_backup = await self._trigger_and_wait_backup(client, cfg["api_url"], headers)
+                        target_backup = await self._trigger_and_wait_backup(
+                            client,
+                            cfg["api_url"],
+                            headers,
+                            target_databases=cfg["target_databases"],
+                        )
                     else:
                         target_backup = todays_ok
 
@@ -207,13 +218,15 @@ class HexTorqBackupSyncService:
                 zip_path = self.backup_dir / archive_name
                 zip_path.write_bytes(dl_resp.content)
 
-            # Extract, deduplicate, and mirror into PostgreSQL
+            # Extract, deduplicate, and mirror target databases (CCTV, Food, Transport)
             ingest_result = await asyncio.to_thread(
                 ingest_backup_zip,
                 str(zip_path),
                 backup_id,
                 archive_name,
                 force,
+                None,
+                cfg["target_databases"],
             )
             self._prune_old_zips(keep_latest=3)
 
@@ -248,14 +261,6 @@ async def run_daily_hextorq_scheduler() -> None:
         except Exception as exc:
             logger.error(f"[HEXTORQ SCHEDULER] Startup sync error: {exc}", exc_info=True)
 
-        try:
-            from services.food_tracker_sync import food_tracker_sync
-            if food_tracker_sync.is_configured():
-                ft_res = await food_tracker_sync.sync_all()
-                logger.info(f"[HEXTORQ SCHEDULER] Startup Food Tracker sync: {ft_res.get('status')} ({ft_res.get('total_synced', 0)} rows)")
-        except Exception as ft_exc:
-            logger.error(f"[HEXTORQ SCHEDULER] Startup Food Tracker sync error: {ft_exc}", exc_info=True)
-
     # Daily loop
     while True:
         try:
@@ -273,14 +278,6 @@ async def run_daily_hextorq_scheduler() -> None:
             logger.info("[HEXTORQ SCHEDULER] Executing daily automated HexTorq backup sync...")
             res = await svc.sync_latest_backup(trigger_fresh=True, force=False)
             logger.info(f"[HEXTORQ SCHEDULER] Daily sync completed: {res.get('status')} (+{res.get('rows_inserted', 0)} inserted, ~{res.get('rows_updated', 0)} updated).")
-
-            try:
-                from services.food_tracker_sync import food_tracker_sync
-                if food_tracker_sync.is_configured():
-                    ft_res = await food_tracker_sync.sync_all()
-                    logger.info(f"[HEXTORQ SCHEDULER] Daily Food Tracker sync completed: {ft_res.get('status')} ({ft_res.get('total_synced', 0)} rows).")
-            except Exception as ft_exc:
-                logger.error(f"[HEXTORQ SCHEDULER] Daily Food Tracker sync failed: {ft_exc}", exc_info=True)
         except asyncio.CancelledError:
             logger.info("[HEXTORQ SCHEDULER] Daily backup scheduler stopped cleanly.")
             break

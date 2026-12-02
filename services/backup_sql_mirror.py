@@ -842,11 +842,11 @@ def ingest_backup_zip(
     archive_name: Optional[str] = None,
     force: bool = False,
     db_path: Optional[str] = None,
+    target_databases: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Extract a backup .zip file, deduplicate identical .sql dumps inside it,
-    mirror exact tables + upsert data into PostgreSQL, and also run department
-    record synchronization when applicable.
+    Extract a backup .zip file, optionally filter to target databases (e.g. CCTV, Food, Transport),
+    deduplicate identical .sql dumps inside it, mirror exact tables + upsert data, and run domain analysis.
     """
     zpath = Path(zip_path).resolve()
     if not zpath.is_file():
@@ -862,12 +862,26 @@ def ingest_backup_zip(
     tot_skipped = 0
     tot_tables = 0
     dedup_files_skipped = 0
+    filtered_out_entries = 0
+    domain_tables_found: Set[str] = set()
+    duplicate_db_warning: Optional[str] = None
+
+    target_tokens = [
+        t.strip().lower().replace("_", "-")
+        for t in (target_databases or [])
+        if t and t.strip()
+    ]
 
     try:
         with zipfile.ZipFile(zpath, "r") as zf:
             sql_entries = [n for n in zf.namelist() if n.lower().endswith(".sql") and not n.endswith("/")]
             for entry in sorted(sql_entries):
                 safe_name = Path(entry).name
+                norm_entry_name = safe_name.lower().replace("_", "-")
+                if target_tokens and not any(tok in norm_entry_name for tok in target_tokens):
+                    filtered_out_entries += 1
+                    continue
+
                 target_sql = extract_dir / safe_name
                 with zf.open(entry) as src, open(target_sql, "wb") as dst:
                     dst.write(src.read())
@@ -889,7 +903,7 @@ def ingest_backup_zip(
                     "rgu_cctv", "rgu_food_db", "rgu_transport_db", "rgu_maintenance_tracker",
                     "rgu_nextup_db", "rgu_power_db", "rgu_reports_db", "rgu_water_db",
                 ]:
-                    if candidate.replace("_", "-") in safe_name.lower() or candidate in safe_name.lower():
+                    if candidate.replace("_", "-") in norm_entry_name or candidate in safe_name.lower():
                         src_db = candidate
                         break
 
@@ -907,15 +921,20 @@ def ingest_backup_zip(
                 tot_skipped += res.get("rows_skipped", 0)
                 tot_tables = max(tot_tables, res.get("tables_synced", 0))
 
-                # Also feed domain analyzer ONLY if dump contains recognizable non-tasks domain tables
-                # (e.g., core_purchaserequest, cctv_camera, transport_department_vehicle)
-                try:
-                    from services.sql_analyzer import process_sql_file
-                    head_txt = target_sql.read_text(encoding="utf-8", errors="ignore")[:250000]
-                    if any(k in head_txt for k in ["core_purchaserequest", "cctv_camera", "transport_department_vehicle", "maintenance_ticket"]):
+                # Detect all CREATE TABLE names across the full SQL dump (never miss tail tables like transport)
+                create_ddls_check, _, _ = _extract_schema_metadata(str(target_sql))
+                dump_table_names = {t.lower() for t in create_ddls_check.keys()}
+                domain_tables_found.update(dump_table_names)
+                if any(k in dump_table_names for k in [
+                    "core_purchaserequest", "core_item", "core_inventory",
+                    "cctv_camera", "cctv_nvr", "maintenance_ticket",
+                    "transport_department_vehicle", "transport_department_fuelentry",
+                ]):
+                    try:
+                        from services.sql_analyzer import process_sql_file
                         process_sql_file(str(target_sql), db_path=db_path)
-                except Exception as ana_exc:
-                    logger.warning(f"Optional domain analyzer skip for {safe_name}: {ana_exc}")
+                    except Exception as ana_exc:
+                        logger.warning(f"Optional domain analyzer skip for {safe_name}: {ana_exc}")
     finally:
         # Clean extracted SQL files to avoid wasting disk space
         try:
@@ -925,17 +944,30 @@ def ingest_backup_zip(
         except Exception:
             pass
 
+    if dedup_files_skipped > 0 and domain_tables_found and not any(
+        any(prefix in t for prefix in ("cctv_", "maintenance_", "core_", "transport_"))
+        for t in domain_tables_found
+    ):
+        duplicate_db_warning = (
+            "HexTorq archive anomaly: target SQL dumps (rgu_cctv / rgu_food_db / rgu_transport_db) "
+            "contained identical tasks_* tables instead of CCTV, Food, or Transport tables."
+        )
+        logger.warning(f"[MIRROR WARNING] {duplicate_db_warning}")
+
     return {
         "status": "success",
         "archive_name": archive_name or zpath.name,
         "backup_id": backup_id,
-        "sql_files_found": len(files_results) + dedup_files_skipped,
+        "target_databases": target_databases or [],
+        "filtered_out_entries": filtered_out_entries,
+        "sql_files_found": len(files_results),
         "unique_sql_processed": sum(1 for r in files_results if r.get("status") == "success"),
         "duplicate_sql_skipped": dedup_files_skipped + sum(1 for r in files_results if r.get("status") == "skipped_duplicate"),
         "tables_synced": tot_tables,
         "rows_inserted": tot_inserted,
         "rows_updated": tot_updated,
         "rows_skipped": tot_skipped,
+        "archive_anomaly": duplicate_db_warning,
         "files": files_results,
     }
 

@@ -544,18 +544,6 @@ async def trigger_refresh_point_sync():
             logger.warning(f"HexTorq sync step during /refresh encountered error: {hx_exc}")
             hextorq_res = {"status": "error", "message": str(hx_exc)}
 
-        food_tracker_res = None
-        try:
-            from services.food_tracker_sync import food_tracker_sync
-            if food_tracker_sync.is_configured():
-                food_tracker_res = await food_tracker_sync.sync_all()
-                ft_total = food_tracker_res.get("total_synced", 0)
-                sync_result["totals"]["updated"] += ft_total
-                sync_result["totals"]["fetched"] += ft_total
-        except Exception as ft_exc:
-            logger.warning(f"Food Tracker sync step during /refresh encountered error: {ft_exc}")
-            food_tracker_res = {"status": "error", "message": str(ft_exc)}
-
         metrics = get_multi_db_metrics_summary()
         return {
             "status": sync_result["status"],
@@ -564,7 +552,6 @@ async def trigger_refresh_point_sync():
             "per_software": sync_result["per_software"],
             "failed_apps": sync_result["failed_apps"],
             "hextorq_backup": hextorq_res,
-            "food_tracker_sync": food_tracker_res,
             "db_metrics": metrics,
         }
     except Exception as exc:
@@ -594,6 +581,7 @@ class HexTorqConfigRequest(BaseModel):
     api_url: str = Field(default="https://git-pipeline.metatronhost.in/cloud-console/api")
     email: str = Field(..., min_length=3)
     password: str = Field(..., min_length=3)
+    target_databases: str = Field(default="rgu_cctv,rgu_food_db,rgu_transport_db")
     daily_sync_hour: int = Field(default=5, ge=0, le=23)
     daily_sync_minute: int = Field(default=0, ge=0, le=59)
     sync_now: bool = Field(default=True)
@@ -663,6 +651,7 @@ async def configure_hextorq_sync(req: HexTorqConfigRequest, authorization: Optio
         "HEXTORQ_API_URL": req.api_url.strip(),
         "HEXTORQ_EMAIL": req.email.strip(),
         "HEXTORQ_PASSWORD": req.password.strip(),
+        "HEXTORQ_TARGET_DATABASES": req.target_databases.strip(),
         "HEXTORQ_DAILY_SYNC_HOUR": str(req.daily_sync_hour),
         "HEXTORQ_DAILY_SYNC_MINUTE": str(req.daily_sync_minute),
         "HEXTORQ_AUTO_SYNC_ON_STARTUP": "true",

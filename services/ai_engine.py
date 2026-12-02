@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -425,6 +426,27 @@ Return STRICT JSON ONLY matching:
         }
 
     @staticmethod
+    def _extract_recent_window_days(text_lower: str) -> Optional[int]:
+        """Parse relative lookback window (in days) from phrases like 'past 2 days', 'today', 'yesterday', 'last week'."""
+        if not text_lower:
+            return None
+        word_nums = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "ten": 10}
+        m_num = re.search(r"(?:past|last|previous|within|recent)\s+(\d+|one|two|three|four|five|six|seven|ten)\s+days?", text_lower)
+        if m_num:
+            raw = m_num.group(1)
+            return int(raw) if raw.isdigit() else word_nums.get(raw, 2)
+        m_hr = re.search(r"(?:past|last|previous|within)\s+(\d+)\s*(?:hours?|hrs?)\b", text_lower)
+        if m_hr:
+            return max(1, (int(m_hr.group(1)) + 23) // 24)
+        if re.search(r"\b(?:past|last|this)\s+week\b", text_lower):
+            return 7
+        if "yesterday" in text_lower:
+            return 1
+        if "today" in text_lower:
+            return 0
+        return None
+
+    @staticmethod
     def _build_mirrored_backup_context(
         c: Any,
         tables: set,
@@ -526,20 +548,65 @@ Return STRICT JSON ONLY matching:
 
                 c.execute(f"""
                     SELECT t.id, t.title, t.description, t.priority, t.status, t.due_date,
-                           t.gm_feedback_notes, t.is_gm_own_task, t.created_at, t.closed_at
+                           t.gm_feedback_notes, t.is_gm_own_task, t.created_at, t.updated_at, t.closed_at
                            {dept_select} {user_select}
                     FROM tasks_task t
                     {dept_join}
                     {user_join}
-                    ORDER BY t.updated_at DESC
+                    ORDER BY COALESCE(t.created_at, t.updated_at) DESC
                     LIMIT 30;
                 """)
                 recent_tasks = c.fetchall()
                 if recent_tasks:
+                    win_days = AIEngine._extract_recent_window_days(combined_lower)
+                    check_days = win_days if win_days is not None else 2
+                    now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+                    cutoff_dt = (now_ist - timedelta(days=check_days)).strftime("%Y-%m-%d")
+                    cutoff_7d = (now_ist - timedelta(days=7)).strftime("%Y-%m-%d")
+
+                    c.execute(f"""
+                        SELECT t.id, t.title, t.priority, t.status, t.created_at
+                               {dept_select} {user_select}
+                        FROM tasks_task t
+                        {dept_join}
+                        {user_join}
+                        ORDER BY t.created_at DESC;
+                    """)
+                    all_dated_tasks = [dict(r) for r in c.fetchall()]
+                    latest_task_ts = str(all_dated_tasks[0].get("created_at") or "")[:19] if all_dated_tasks else "N/A"
+                    in_window_tasks = [
+                        r for r in all_dated_tasks
+                        if str(r.get("created_at") or "")[:10] >= cutoff_dt
+                    ]
+                    in_7d_tasks = [
+                        r for r in all_dated_tasks
+                        if str(r.get("created_at") or "")[:10] >= cutoff_7d
+                    ]
+                    backup_facts.append(
+                        f"\n#### 🕒 RECENT TASKS / TICKETS BY DATE (`tasks_task`, Reference Date: `{now_ist.strftime('%Y-%m-%d')}`):"
+                    )
+                    backup_facts.append(
+                        f"- **Latest Task Created Timestamp:** `{latest_task_ts}` | "
+                        f"**Tasks Created Since `{cutoff_dt}` (Past {check_days} Days):** `{len(in_window_tasks)}` | "
+                        f"**Past 7 Days (since `{cutoff_7d}`):** `{len(in_7d_tasks)}`"
+                    )
+                    for wt in in_window_tasks[:15]:
+                        backup_facts.append(
+                            f"  * Task `#{wt.get('id')}`: **{wt.get('title')}** | Dept: `{wt.get('department_name', 'N/A')}` | "
+                            f"Status: **{wt.get('status')}** | Priority: `{wt.get('priority')}` | "
+                            f"Created: `{str(wt.get('created_at') or '')[:19]}` | Assignee: `{wt.get('assignee_name', 'Unassigned')}`"
+                        )
+
                     backup_records.append("\n#### 📋 RECENT TASKS FROM BACKUP (`tasks_task`):")
                     for tk in recent_tasks:
                         row_d = dict(tk)
-                        backup_records.append(f"- [tasks_task] ID: {row_d.get('id')} | Title: **{row_d.get('title')}** | Dept: `{row_d.get('department_name', 'N/A')}` | Assignee: `{row_d.get('assignee_name', 'Unassigned')}` | Priority: `{row_d.get('priority')}` | Status: **{row_d.get('status')}** | Due: `{row_d.get('due_date')}` | Desc: `{str(row_d.get('description') or '')[:180]}`")
+                        backup_records.append(
+                            f"- [tasks_task] ID: {row_d.get('id')} | Title: **{row_d.get('title')}** | "
+                            f"Dept: `{row_d.get('department_name', 'N/A')}` | Assignee: `{row_d.get('assignee_name', 'Unassigned')}` | "
+                            f"Priority: `{row_d.get('priority')}` | Status: **{row_d.get('status')}** | "
+                            f"Created: `{str(row_d.get('created_at') or '')[:19]}` | Due: `{row_d.get('due_date')}` | "
+                            f"Desc: `{str(row_d.get('description') or '')[:180]}`"
+                        )
             except Exception as exc:
                 logger.warning(f"tasks_task summary skipped: {exc}")
 
@@ -802,7 +869,7 @@ Return STRICT JSON ONLY matching:
                         cctv_devices["biometrics"].append(p)
                     elif etype == "Network Switch":
                         cctv_devices["switches"].append(p)
-                    elif "Ticket" in etype:
+                    elif etype in ("Maintenance Ticket", "CCTV Ticket", "Ticket"):
                         cctv_devices["tickets"].append(p)
                     elif "Project" in etype:
                         cctv_devices["projects"].append(p)
@@ -861,7 +928,35 @@ Return STRICT JSON ONLY matching:
                 for t in cctv_devices["tickets"]:
                     if (t.get("status") or "").lower() == "open":
                         tid = t.get("ticket_number") or t.get("id")
-                        sql_facts.append(f"  * **{tid}**: `{t.get('issue_description')}` | Block: `{t.get('block')}` | Status: **Open**")
+                        sql_facts.append(f"  * **{tid}**: `{t.get('issue_description')}` | Block: `{t.get('block')}` | Created: `{t.get('created_date') or t.get('date_logged') or 'N/A'}` | Status: **Open**")
+
+                # Exact Date-Window Breakdown for Maintenance Tickets
+                win_days = self._extract_recent_window_days(combined_lower)
+                check_days = win_days if win_days is not None else 2
+                now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+                cutoff_str = (now_ist - timedelta(days=check_days)).strftime("%Y-%m-%d")
+                dated_tickets = []
+                for t in cctv_devices["tickets"]:
+                    dt_raw = str(t.get("created_date") or t.get("date_logged") or t.get("created_at") or "").strip()[:10]
+                    if re.match(r"^20\d{2}-\d{2}-\d{2}$", dt_raw):
+                        dated_tickets.append((dt_raw, t))
+                dated_tickets.sort(key=lambda pair: (pair[0], str(pair[1].get("ticket_number") or pair[1].get("id") or "")), reverse=True)
+                latest_tkt_date = dated_tickets[0][0] if dated_tickets else "N/A"
+                recent_tkt_matches = [(dt, tk) for dt, tk in dated_tickets if dt >= cutoff_str]
+                sql_facts.append(
+                    f"- **Maintenance Tickets Date-Window Analytics (Current Date `{now_ist.strftime('%Y-%m-%d')}`):** "
+                    f"Latest Synchronized Ticket Date = **`{latest_tkt_date}`** | "
+                    f"Tickets Raised Since `{cutoff_str}` (Past {check_days} Days) = **`{len(recent_tkt_matches)}`**"
+                )
+                if recent_tkt_matches:
+                    for dt, tk in recent_tkt_matches[:15]:
+                        tid = tk.get("ticket_number") or tk.get("id")
+                        sql_facts.append(f"  * `{dt}` | **{tid}**: `{tk.get('issue_description')}` | Block: `{tk.get('block')}` | Status: **{tk.get('status')}**")
+                elif dated_tickets:
+                    sql_facts.append("- **5 Most Recent Synchronized Maintenance Tickets (`cctv_tickets`):**")
+                    for dt, tk in dated_tickets[:5]:
+                        tid = tk.get("ticket_number") or tk.get("id")
+                        sql_facts.append(f"  * `{dt}` | **{tid}**: `{tk.get('issue_description')}` | Block: `{tk.get('block')}` | Status: **{tk.get('status')}**")
 
             # Campus Transport Fleet Intelligence
             buses = []
@@ -1324,9 +1419,10 @@ Return STRICT JSON ONLY matching:
             matched_summary = "\n".join(relevant_records) if relevant_records else "No specific records found."
             dossier_summary = "\n\n".join(target_entity_dossiers) if target_entity_dossiers else ""
 
+            now_ref_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M IST")
             context_parts = [
                 "=== SYNCHRONIZED CAMPUS GROUND TRUTH DATABASE START ===",
-                f"TOTAL SYNCHRONIZED RECORDS: {total_records} (Active Engine: {active_engine.upper()})",
+                f"CURRENT REFERENCE DATE/TIME: {now_ref_ist} | TOTAL SYNCHRONIZED RECORDS: {total_records} (Active Engine: {active_engine.upper()})",
                 "\nCURRENT DEPARTMENT BREAKDOWN:\n" + dept_summary,
             ]
             if dossier_summary:

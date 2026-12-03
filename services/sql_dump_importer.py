@@ -60,15 +60,22 @@ def parse_food_dump(sql_path: str) -> List[Dict[str, Any]]:
     - Food Vendors / Suppliers
     """
     target_tables = [
+        "core_category",
         "core_item",
         "core_inventory",
         "core_materialrequest",
         "core_purchaserequest",
+        "core_procurement",
         "core_vendor",
         "core_organizationunit"
     ]
     raw = parse_copy_block_from_sql(sql_path, target_tables)
     records = []
+
+    categories_map = {str(c["id"]): c.get("name") or "" for c in raw.get("core_category", [])}
+    items_map = {str(it["id"]): it for it in raw.get("core_item", [])}
+    vendors_map = {str(v["id"]): v.get("name") or "" for v in raw.get("core_vendor", [])}
+    prs_map = {str(p["id"]): p.get("pr_reference") or f"PR-{p['id']}" for p in raw.get("core_purchaserequest", [])}
 
     # 1. Food Items
     for item in raw.get("core_item", []):
@@ -79,6 +86,7 @@ def parse_food_dump(sql_path: str) -> List[Dict[str, Any]]:
             "name": item.get("name", rec_id),
             "unit": item.get("unit"),
             "category_id": item.get("category_id"),
+            "category_name": categories_map.get(str(item.get("category_id") or ""), ""),
             "min_stock_level": item.get("min_stock_level"),
             "status": "Active"
         })
@@ -124,7 +132,28 @@ def parse_food_dump(sql_path: str) -> List[Dict[str, Any]]:
             "vendor_id": pr.get("vendor_id")
         })
 
-    # 5. Food Vendors
+    # 5. Itemized Procurement Line Items (core_procurement)
+    for proc in raw.get("core_procurement", []):
+        rec_id = f"FOOD-PROC-{proc['id']}"
+        item_obj = items_map.get(str(proc.get("item_id") or ""), {})
+        cat_name = categories_map.get(str(item_obj.get("category_id") or ""), "")
+        records.append({
+            "id": rec_id,
+            "entity_type": "Food Procurement",
+            "purchase_date": str(proc.get("purchase_date") or "")[:10],
+            "vendor_name": vendors_map.get(str(proc.get("vendor_id") or ""), "Unknown Vendor"),
+            "invoice_number": prs_map.get(str(proc.get("purchase_request_id") or ""), proc.get("description_of_work") or ""),
+            "item_name": item_obj.get("name") or f"Item-{proc.get('item_id')}",
+            "category_name": cat_name,
+            "quantity": proc.get("quantity"),
+            "unit": proc.get("unit") or item_obj.get("unit") or "Units",
+            "unit_price": proc.get("unit_price"),
+            "tax_rate": proc.get("tax_rate"),
+            "total_price": proc.get("total_price"),
+            "purchase_type": proc.get("purchase_type") or "REGULAR",
+        })
+
+    # 6. Food Vendors
     for v in raw.get("core_vendor", []):
         if not v.get("name") or v.get("name") == "Opening Stock":
             continue

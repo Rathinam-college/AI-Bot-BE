@@ -125,13 +125,25 @@ def parse_cctv_backup_sql(sql_file_path: str) -> Dict[str, List[Dict[str, Any]]]
                         table_records[t].append(obj)
         i += 1
 
+    # Support pg_dump COPY ... FROM stdin; archives (e.g. HexTorq Cloud Console backups)
+    if not any(table_records.values()):
+        from services.sql_dump_importer import parse_copy_block_from_sql
+        table_records = parse_copy_block_from_sql(sql_file_path, target_tables)
+
+    def _int_id(val: Any) -> int:
+        try:
+            return int(val)
+        except Exception:
+            return 0
+
     # Map into Software 1, 2, 3
     # Software 1: CCTV Surveillance (Cameras, NVRs, Biometrics)
     app1_records = []
     for cam in table_records["cctv_camera"]:
-        cid = cam.get("cameraId") or f"CAM-{cam['id']:03d}"
+        nid = _int_id(cam.get("id"))
+        cid = cam.get("cameraId") or f"CAM-{nid:03d}"
         app1_records.append({
-            "id": f"CAM-{cam['id']:03d}",
+            "id": f"CAM-{nid:03d}",
             "entity_type": "CCTV Camera",
             "camera_code": cid,
             "name": cam.get("name"),
@@ -152,8 +164,9 @@ def parse_cctv_backup_sql(sql_file_path: str) -> Dict[str, List[Dict[str, Any]]]
         })
 
     for nvr in table_records["cctv_nvr"]:
+        nid = _int_id(nvr.get("id"))
         app1_records.append({
-            "id": f"NVR-{nvr['id']:03d}",
+            "id": f"NVR-{nid:03d}",
             "entity_type": "NVR / Storage",
             "nvr_name": nvr.get("nvrName"),
             "ip_address": nvr.get("ipAddress"),
@@ -170,8 +183,9 @@ def parse_cctv_backup_sql(sql_file_path: str) -> Dict[str, List[Dict[str, Any]]]
         })
 
     for bio in table_records["cctv_biometric"]:
+        nid = _int_id(bio.get("id"))
         app1_records.append({
-            "id": f"BIO-{bio['id']:03d}",
+            "id": f"BIO-{nid:03d}",
             "entity_type": "Biometric Device",
             "device_name": bio.get("name"),
             "location": bio.get("location"),
@@ -190,8 +204,9 @@ def parse_cctv_backup_sql(sql_file_path: str) -> Dict[str, List[Dict[str, Any]]]
     # Software 2: Network Infrastructure & Racks
     app2_records = []
     for sw in table_records["cctv_networkswitch"]:
+        nid = _int_id(sw.get("id"))
         app2_records.append({
-            "id": f"SW-{sw['id']:03d}",
+            "id": f"SW-{nid:03d}",
             "entity_type": "Network Switch",
             "switch_name": sw.get("name"),
             "location": sw.get("location"),
@@ -209,8 +224,9 @@ def parse_cctv_backup_sql(sql_file_path: str) -> Dict[str, List[Dict[str, Any]]]
         })
 
     for rk in table_records["cctv_rack"]:
+        nid = _int_id(rk.get("id"))
         app2_records.append({
-            "id": f"RACK-{rk['id']:03d}",
+            "id": f"RACK-{nid:03d}",
             "entity_type": "Server Rack",
             "rack_name": rk.get("name"),
             "location": rk.get("location"),
@@ -225,8 +241,9 @@ def parse_cctv_backup_sql(sql_file_path: str) -> Dict[str, List[Dict[str, Any]]]
         })
 
     for rel in table_records["cctv_camerarelocation"]:
+        nid = _int_id(rel.get("id"))
         app2_records.append({
-            "id": f"RELOC-{rel['id']:03d}",
+            "id": f"RELOC-{nid:03d}",
             "entity_type": "Camera Relocation Event",
             "old_location": rel.get("oldLocation"),
             "new_location": rel.get("newLocation"),
@@ -239,10 +256,11 @@ def parse_cctv_backup_sql(sql_file_path: str) -> Dict[str, List[Dict[str, Any]]]
     # Software 3: Maintenance Tickets & Projects
     app3_records = []
     for tkt in table_records["maintenance_ticket"]:
+        nid = _int_id(tkt.get("id"))
         app3_records.append({
-            "id": f"TKT-{tkt['id']:04d}",
+            "id": f"TKT-{nid:04d}",
             "entity_type": "Maintenance Ticket",
-            "ticket_number": f"TKT-{tkt['id']:04d}",
+            "ticket_number": f"TKT-{nid:04d}",
             "issue_description": tkt.get("issueDescription"),
             "status": tkt.get("status"),
             "category": tkt.get("category"),
@@ -253,15 +271,16 @@ def parse_cctv_backup_sql(sql_file_path: str) -> Dict[str, List[Dict[str, Any]]]
             "floor": str(tkt.get("floor")),
             "raised_by_name": tkt.get("raisedByName"),
             "instruction_by": tkt.get("instructionBy"),
-            "created_date": str(tkt.get("createdDate")),
-            "completed_date": str(tkt.get("completedDate")),
+            "created_date": str(tkt.get("createdDate") or ""),
+            "completed_date": str(tkt.get("completedDate") or ""),
             "total_time": tkt.get("totalTime"),
             "remarks": tkt.get("remarks"),
         })
 
     for prj in table_records["maintenance_project"]:
+        nid = _int_id(prj.get("id"))
         app3_records.append({
-            "id": f"PROJ-{prj['id']:03d}",
+            "id": f"PROJ-{nid:03d}",
             "entity_type": "Maintenance Project",
             "project_name": prj.get("name"),
             "client_name": prj.get("client_name"),

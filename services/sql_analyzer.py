@@ -433,15 +433,17 @@ def parse_sql_file_to_records(sql_path: str, department: str) -> List[Dict[str, 
 
 
 def sync_records_to_relational_tables(department: str, records: List[Dict[str, Any]], db_path: str) -> None:
-    """Populate typed domain tables in SQLite for structured departmental queries."""
+    """Populate typed domain tables in PostgreSQL or SQLite with zero duplicates."""
     conn = get_connection(db_path)
     try:
         with conn:
+            cur = conn.cursor()
             if department == "Food":
                 prs = []
                 mrs = []
                 items = []
                 inv = []
+                procs = []
                 vendors = []
                 for r in records:
                     rid = str(r.get("id", ""))
@@ -481,19 +483,72 @@ def sync_records_to_relational_tables(department: str, records: List[Dict[str, A
                         except Exception:
                             pass
                         inv.append((rid, str(r.get("item_id", "")), qty, min_lvl, r.get("status", "In Stock"), raw_str))
+                    elif etype == "Food Procurement":
+                        qty = up = tax = tot = 0.0
+                        try:
+                            qty = float(r.get("quantity") or 0)
+                            up = float(r.get("unit_price") or 0)
+                            tax = float(r.get("tax_rate") or 0)
+                            tot = float(r.get("total_price") or 0)
+                        except Exception:
+                            pass
+                        procs.append((
+                            rid, r.get("purchase_date"), r.get("vendor_name"),
+                            r.get("invoice_number"), r.get("item_name"), qty,
+                            r.get("unit"), up, tax, tot, r.get("purchase_type", "REGULAR"), raw_str
+                        ))
                     elif etype == "Food Vendor":
                         vendors.append((rid, r.get("name", rid), r.get("contact_person"), r.get("phone"), r.get("address"), raw_str))
 
                 if prs:
-                    conn.executemany("INSERT OR REPLACE INTO food_purchase_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)", prs)
+                    cur.executemany("""
+                        INSERT INTO food_purchase_requests (id, pr_reference, order_date, delivery_date, vendor_id, total_amount, status, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            pr_reference=EXCLUDED.pr_reference, order_date=EXCLUDED.order_date, delivery_date=EXCLUDED.delivery_date,
+                            vendor_id=EXCLUDED.vendor_id, total_amount=EXCLUDED.total_amount, status=EXCLUDED.status, raw_json=EXCLUDED.raw_json
+                    """, prs)
                 if mrs:
-                    conn.executemany("INSERT OR REPLACE INTO food_material_requests VALUES (?, ?, ?, ?, ?, ?, ?)", mrs)
+                    cur.executemany("""
+                        INSERT INTO food_material_requests (id, mr_number, order_date, target_date, meal_type, status, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            mr_number=EXCLUDED.mr_number, order_date=EXCLUDED.order_date, target_date=EXCLUDED.target_date,
+                            meal_type=EXCLUDED.meal_type, status=EXCLUDED.status, raw_json=EXCLUDED.raw_json
+                    """, mrs)
                 if items:
-                    conn.executemany("INSERT OR REPLACE INTO food_items VALUES (?, ?, ?, ?, ?, ?)", items)
+                    cur.executemany("""
+                        INSERT INTO food_items (id, name, unit, min_stock_level, status, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            name=EXCLUDED.name, unit=EXCLUDED.unit, min_stock_level=EXCLUDED.min_stock_level,
+                            status=EXCLUDED.status, raw_json=EXCLUDED.raw_json
+                    """, items)
                 if inv:
-                    conn.executemany("INSERT OR REPLACE INTO food_inventory VALUES (?, ?, ?, ?, ?, ?)", inv)
+                    cur.executemany("""
+                        INSERT INTO food_inventory (id, item_id, current_quantity, min_stock_level, status, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            item_id=EXCLUDED.item_id, current_quantity=EXCLUDED.current_quantity,
+                            min_stock_level=EXCLUDED.min_stock_level, status=EXCLUDED.status, raw_json=EXCLUDED.raw_json
+                    """, inv)
+                if procs:
+                    cur.executemany("""
+                        INSERT INTO food_procurement (id, purchase_date, vendor_name, invoice_number, item_name, quantity, unit, unit_price, tax_rate, total_price, purchase_type, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            purchase_date=EXCLUDED.purchase_date, vendor_name=EXCLUDED.vendor_name, invoice_number=EXCLUDED.invoice_number,
+                            item_name=EXCLUDED.item_name, quantity=EXCLUDED.quantity, unit=EXCLUDED.unit, unit_price=EXCLUDED.unit_price,
+                            tax_rate=EXCLUDED.tax_rate, total_price=EXCLUDED.total_price, purchase_type=EXCLUDED.purchase_type, raw_json=EXCLUDED.raw_json
+                    """, procs)
                 if vendors:
-                    conn.executemany("INSERT OR REPLACE INTO food_vendors VALUES (?, ?, ?, ?, ?, ?)", vendors)
+                    cur.executemany("""
+                        INSERT INTO food_vendors (id, name, contact_person, phone, address, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            name=EXCLUDED.name, contact_person=EXCLUDED.contact_person, phone=EXCLUDED.phone,
+                            address=EXCLUDED.address, raw_json=EXCLUDED.raw_json
+                    """, vendors)
 
             elif department == "CCTV":
                 cams = []
@@ -513,30 +568,61 @@ def sync_records_to_relational_tables(department: str, records: List[Dict[str, A
                             r.get("location"), r.get("ip_address"), r.get("status", "Online"),
                             r.get("nvr_name"), raw_str
                         ))
-                    elif etype == "NVR Device":
+                    elif etype in ("NVR Device", "NVR / Storage"):
                         ch = 0
                         try:
-                            ch = int(r.get("total_channels") or 0)
+                            ch = int(r.get("total_channels") or r.get("channel_count") or 0)
                         except Exception:
                             pass
-                        nvrs.append((rid, r.get("name", rid), r.get("block"), r.get("ip_address"), ch, r.get("status", "Online"), raw_str))
+                        nvrs.append((rid, r.get("name") or r.get("nvr_name") or rid, r.get("block"), r.get("ip_address"), ch, r.get("status", "Online"), raw_str))
                     elif etype == "Network Switch":
-                        switches.append((rid, r.get("switch_name", rid), r.get("location"), r.get("ip_address"), r.get("status", "Online"), raw_str))
+                        switches.append((rid, r.get("switch_name") or r.get("name") or rid, r.get("location"), r.get("ip_address"), r.get("status", "Online"), raw_str))
                     elif etype == "Biometric Device":
-                        bios.append((rid, r.get("name", rid), r.get("block"), r.get("location"), r.get("ip_address"), r.get("status", "Online"), raw_str))
+                        bios.append((rid, r.get("device_name") or r.get("name") or rid, r.get("block"), r.get("location"), r.get("ip_address"), r.get("status", "Online"), raw_str))
                     elif etype == "Maintenance Ticket":
-                        tkts.append((rid, r.get("ticket_number", rid), r.get("issue_description"), r.get("status", "Open"), r.get("block"), r.get("date_logged"), raw_str))
+                        tkts.append((rid, r.get("ticket_number", rid), r.get("issue_description"), r.get("status", "Open"), r.get("block"), r.get("date_logged") or r.get("created_date"), raw_str))
 
                 if cams:
-                    conn.executemany("INSERT OR REPLACE INTO cctv_cameras VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", cams)
+                    cur.executemany("""
+                        INSERT INTO cctv_cameras (id, camera_code, camera_type, device_type, name, block, location, ip_address, status, nvr_name, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            camera_code=EXCLUDED.camera_code, camera_type=EXCLUDED.camera_type, device_type=EXCLUDED.device_type,
+                            name=EXCLUDED.name, block=EXCLUDED.block, location=EXCLUDED.location, ip_address=EXCLUDED.ip_address,
+                            status=EXCLUDED.status, nvr_name=EXCLUDED.nvr_name, raw_json=EXCLUDED.raw_json
+                    """, cams)
                 if nvrs:
-                    conn.executemany("INSERT OR REPLACE INTO cctv_nvrs VALUES (?, ?, ?, ?, ?, ?, ?)", nvrs)
+                    cur.executemany("""
+                        INSERT INTO cctv_nvrs (id, name, block, ip_address, total_channels, status, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            name=EXCLUDED.name, block=EXCLUDED.block, ip_address=EXCLUDED.ip_address,
+                            total_channels=EXCLUDED.total_channels, status=EXCLUDED.status, raw_json=EXCLUDED.raw_json
+                    """, nvrs)
                 if switches:
-                    conn.executemany("INSERT OR REPLACE INTO cctv_switches VALUES (?, ?, ?, ?, ?, ?)", switches)
+                    cur.executemany("""
+                        INSERT INTO cctv_switches (id, switch_name, location, ip_address, status, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            switch_name=EXCLUDED.switch_name, location=EXCLUDED.location, ip_address=EXCLUDED.ip_address,
+                            status=EXCLUDED.status, raw_json=EXCLUDED.raw_json
+                    """, switches)
                 if bios:
-                    conn.executemany("INSERT OR REPLACE INTO cctv_biometrics VALUES (?, ?, ?, ?, ?, ?)", bios)
+                    cur.executemany("""
+                        INSERT INTO cctv_biometrics (id, name, block, location, ip_address, status, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            name=EXCLUDED.name, block=EXCLUDED.block, location=EXCLUDED.location,
+                            ip_address=EXCLUDED.ip_address, status=EXCLUDED.status, raw_json=EXCLUDED.raw_json
+                    """, bios)
                 if tkts:
-                    conn.executemany("INSERT OR REPLACE INTO cctv_tickets VALUES (?, ?, ?, ?, ?, ?, ?)", tkts)
+                    cur.executemany("""
+                        INSERT INTO cctv_tickets (id, ticket_number, issue_description, status, block, date_logged, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            ticket_number=EXCLUDED.ticket_number, issue_description=EXCLUDED.issue_description,
+                            status=EXCLUDED.status, block=EXCLUDED.block, date_logged=EXCLUDED.date_logged, raw_json=EXCLUDED.raw_json
+                    """, tkts)
 
             elif department == "Transport":
                 vehicles = []
@@ -560,9 +646,7 @@ def sync_records_to_relational_tables(department: str, records: List[Dict[str, A
                             r.get("model"), r.get("status", "Active"), raw_str
                         ))
                     elif etype == "Transport Fuel Entry":
-                        liters = 0.0
-                        amt = 0.0
-                        km = 0.0
+                        liters = amt = km = 0.0
                         try:
                             liters = float(r.get("liters") or 0)
                             amt = float(r.get("amount") or 0)
@@ -578,16 +662,40 @@ def sync_records_to_relational_tables(department: str, records: List[Dict[str, A
                             pass
                         rnws.append((rid, r.get("vehicle_number"), r.get("document_type"), r.get("new_expiry_date"), r.get("status", "Valid"), paid, raw_str))
                     elif etype == "Transport Service Request":
-                        services.append((rid, r.get("vehicle_number"), r.get("issue"), r.get("status", "Open"), raw_str))
+                        services.append((rid, r.get("vehicle_number"), r.get("nature_of_problem") or r.get("issue"), r.get("status", "Open"), raw_str))
 
                 if vehicles:
-                    conn.executemany("INSERT OR REPLACE INTO transport_vehicles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", vehicles)
+                    cur.executemany("""
+                        INSERT INTO transport_vehicles (id, vehicle_number, driver_name, driver_contact_no, seating_capacity, make, model, status, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            vehicle_number=EXCLUDED.vehicle_number, driver_name=EXCLUDED.driver_name,
+                            driver_contact_no=EXCLUDED.driver_contact_no, seating_capacity=EXCLUDED.seating_capacity,
+                            make=EXCLUDED.make, model=EXCLUDED.model, status=EXCLUDED.status, raw_json=EXCLUDED.raw_json
+                    """, vehicles)
                 if fuels:
-                    conn.executemany("INSERT OR REPLACE INTO transport_fuel_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?)", fuels)
+                    cur.executemany("""
+                        INSERT INTO transport_fuel_entries (id, vehicle_number, date, liters, amount, total_km, bill_no, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            vehicle_number=EXCLUDED.vehicle_number, date=EXCLUDED.date, liters=EXCLUDED.liters,
+                            amount=EXCLUDED.amount, total_km=EXCLUDED.total_km, bill_no=EXCLUDED.bill_no, raw_json=EXCLUDED.raw_json
+                    """, fuels)
                 if rnws:
-                    conn.executemany("INSERT OR REPLACE INTO transport_renewals VALUES (?, ?, ?, ?, ?, ?, ?)", rnws)
+                    cur.executemany("""
+                        INSERT INTO transport_renewals (id, vehicle_number, document_type, new_expiry_date, status, amount_paid, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            vehicle_number=EXCLUDED.vehicle_number, document_type=EXCLUDED.document_type,
+                            new_expiry_date=EXCLUDED.new_expiry_date, status=EXCLUDED.status, amount_paid=EXCLUDED.amount_paid, raw_json=EXCLUDED.raw_json
+                    """, rnws)
                 if services:
-                    conn.executemany("INSERT OR REPLACE INTO transport_services VALUES (?, ?, ?, ?, ?)", services)
+                    cur.executemany("""
+                        INSERT INTO transport_services (id, vehicle_number, issue, status, raw_json)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            vehicle_number=EXCLUDED.vehicle_number, issue=EXCLUDED.issue, status=EXCLUDED.status, raw_json=EXCLUDED.raw_json
+                    """, services)
     finally:
         conn.close()
 

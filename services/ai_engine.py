@@ -874,13 +874,39 @@ Return STRICT JSON ONLY matching:
                     elif "Project" in etype:
                         cctv_devices["projects"].append(p)
 
+            # Prefer authoritative mirrored HexTorq table `maintenance_ticket` when populated
+            # so stale historical rows in software_records never inflate or skew live counts.
+            if "maintenance_ticket" in tables:
+                try:
+                    c.execute("SELECT COUNT(*) FROM maintenance_ticket")
+                    mt_cnt = c.fetchone()[0]
+                    if mt_cnt and mt_cnt > 0:
+                        c.execute("SELECT * FROM maintenance_ticket")
+                        mirrored_tkts = []
+                        for r in c.fetchall():
+                            rd = dict(r)
+                            tid_num = int(rd.get("id") or 0) if str(rd.get("id") or "").isdigit() else rd.get("id")
+                            tkt_no = f"TKT-{tid_num:04d}" if isinstance(tid_num, int) else str(rd.get("id") or "")
+                            mirrored_tkts.append({
+                                "id": tkt_no,
+                                "ticket_number": tkt_no,
+                                "issue_description": rd.get("issueDescription"),
+                                "status": rd.get("status"),
+                                "category": rd.get("category"),
+                                "block": rd.get("block"),
+                                "created_date": str(rd.get("createdDate") or rd.get("createdAt") or "")[:10],
+                            })
+                        cctv_devices["tickets"] = mirrored_tkts
+                except Exception as mt_exc:
+                    logger.debug(f"Mirrored maintenance_ticket read skipped: {mt_exc}")
+
             # Fallback to domain tables if software_records didn't have full CCTV data
             if not cctv_devices["cameras"] and "cctv_cameras" in tables:
-                c.execute("SELECT * FROM cctv_cameras LIMIT 150")
+                c.execute("SELECT * FROM cctv_cameras LIMIT 300")
                 for r in c.fetchall():
                     cctv_devices["cameras"].append(dict(r))
             if not cctv_devices["tickets"] and "cctv_tickets" in tables:
-                c.execute("SELECT * FROM cctv_tickets LIMIT 100")
+                c.execute("SELECT * FROM cctv_tickets LIMIT 400")
                 for r in c.fetchall():
                     cctv_devices["tickets"].append(dict(r))
 
